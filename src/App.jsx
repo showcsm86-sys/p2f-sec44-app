@@ -6,9 +6,9 @@ const DEFAULT_AIRCRAFTS = ['1호기', '2호기'];
 const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'QA대기', 'Closed'];
 const ZONE_OPTIONS = ['전체', 'Center Tank', 'Pressure Deck', 'Wheel Well'];
 const STORAGE_AIRCRAFT_KEY = 'p2f_sec44_aircraft_list_v1';
+const STORAGE_BACKUP_KEY = 'p2f_sec44_aircraft_backups_v1';
 
 export default function App() {
-  // 저장된 호기 목록 불러오기 (기본 1호기, 2호기 + 3호기, 4호기 등 추가된 호기)
   const [aircraftList, setAircraftList] = useState(() => {
     try {
       const saved = localStorage.getItem(STORAGE_AIRCRAFT_KEY);
@@ -22,6 +22,19 @@ export default function App() {
       // 무시하고 기본값 사용
     }
     return DEFAULT_AIRCRAFTS;
+  });
+
+  const [backups, setBackups] = useState(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_BACKUP_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // 무시
+    }
+    return [];
   });
 
   const [activeAircraft, setActiveAircraft] = useState(() => aircraftList[0] || '1호기');
@@ -38,7 +51,10 @@ export default function App() {
 
   const [loading, setLoading] = useState(true);
   const [seeding, setSeeding] = useState(false);
+  const [deletingAircraft, setDeletingAircraft] = useState(false);
+  const [restoringId, setRestoringId] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [noticeMsg, setNoticeMsg] = useState('');
   const [newChecklistTitle, setNewChecklistTitle] = useState('');
   const [newChildForm, setNewChildForm] = useState({
     parent_id: '',
@@ -49,7 +65,6 @@ export default function App() {
     bl: '',
   });
 
-  // 호기 목록을 브라우저에 저장하고, DB에 이미 존재하는 호기도 자동 합치기
   const saveAircraftList = useCallback((nextList) => {
     const cleaned = Array.from(
       new Set(nextList.map((item) => String(item || '').trim()).filter(Boolean))
@@ -63,9 +78,20 @@ export default function App() {
     }
   }, []);
 
+  const saveBackups = useCallback((nextBackups) => {
+    setBackups(nextBackups);
+    try {
+      localStorage.setItem(STORAGE_BACKUP_KEY, JSON.stringify(nextBackups));
+    } catch {
+      // 저장소 제한 시 무시
+    }
+  }, []);
+
   // 새 호기(3호기, 4호기 등) 창 추가
   const handleAddAircraft = (e) => {
     e.preventDefault();
+    setErrorMsg('');
+    setNoticeMsg('');
     const name = newAircraftName.trim();
     if (!name) return;
 
@@ -73,9 +99,176 @@ export default function App() {
     saveAircraftList(updated);
     setActiveAircraft(name);
     setNewAircraftName('');
+    setNoticeMsg(`'${name}' 전용 작업창이 추가되었습니다.`);
   };
 
-  // 현재 선택된 호기로 활동 로그 기록
+  // 호기 삭제 전 데이터 백업 스냅샷 생성
+  const createAircraftBackupSnapshot = async (targetAircraft) => {
+    const { data: targetCards, error: cardErr } = await supabase
+      .from('job_cards')
+      .select('*')
+      .eq('aircraft_no', targetAircraft);
+    if (cardErr) throw cardErr;
+
+    const cardIds = (targetCards || []).map((c) => c.id);
+    let targetItems = [];
+    if (cardIds.length > 0) {
+      const { data: itemRows, error: itemErr } = await supabase
+        .from('card_checklist_items')
+        .select('*')
+        .in('card_id', cardIds);
+      if (itemErr) throw itemErr;
+      targetItems = itemRows || [];
+    }
+
+    const { data: targetLogs, error: logErr } = await supabase
+      .from('activity_logs')
+      .select('*')
+      .eq('aircraft_no', targetAircraft);
+    if (logErr) throw logErr;
+
+    return {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      aircraft_no: targetAircraft,
+      saved_at: new Date().toISOString(),
+      card_count: (targetCards || []).length,
+      checklist_count: targetItems.length,
+      log_count: (targetLogs || []).length,
+      data: {
+        cards: targetCards || [],
+        checklist_items: targetItems,
+        logs: targetLogs || [],
+      },
+    };
+  };
+
+  // 호기 삭제 (경고 확인 + 자동 백업 + DB 삭제)
+  const handleDeleteAircraft = async (targetAircraft) => {
+    if (DEFAULT_AIRCRAFTS.includes(targetAircraft)) {
+      setErrorMsg(`${targetAircraft}는 기본 호기이므로 삭제할 수 없습니다.`);
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `[경고] '${targetAircraft}' 작업창과 해당 호기에 등록된 작업카드·체크리스트·활동 로그가 삭제됩니다.\n\n삭제 직전 백업이 자동 저장되지만, 정말 '${targetAircraft}'를 삭제하시겠습니까?`
+    );
+    if (!confirmed) return;
+
+    setDeletingAircraft(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      const snapshot = await createAircraftBackupSnapshot(targetAircraft);
+      const nextBackups = [snapshot, ...backups].slice(0, 15);
+      saveBackups(nextBackups);
+
+      const { error: delCardsErr } = await supabase
+        .from('job_cards')
+        .delete()
+        .eq('aircraft_no', targetAircraft);
+      if (delCardsErr) throw delCardsErr;
+
+      const { error: delLogsErr } = await supabase
+        .from('activity_logs')
+        .delete()
+        .eq('aircraft_no', targetAircraft);
+      if (delLogsErr) throw delLogsErr;
+
+      const remaining = aircraftList.filter((ac) => ac !== targetAircraft);
+      const finalList = remaining.length > 0 ? remaining : DEFAULT_AIRCRAFTS;
+      saveAircraftList(finalList);
+
+      if (activeAircraft === targetAircraft) {
+        setActiveAircraft(finalList[0]);
+      }
+
+      setNoticeMsg(
+        `'${targetAircraft}'가 삭제되었습니다. (카드 ${snapshot.card_count}건 백업 저장됨 — 아래 백업 내역에서 언제든 복원 가능)`
+      );
+    } catch (err) {
+      setErrorMsg(err.message || `'${targetAircraft}' 삭제 중 오류가 발생했습니다.`);
+    } finally {
+      setDeletingAircraft(false);
+    }
+  };
+
+  // 백업에서 호기 및 카드 복원
+  const handleRestoreBackup = async (backupItem) => {
+    if (!backupItem || restoringId) return;
+    const confirmed = window.confirm(
+      `'${backupItem.aircraft_no}' 백업 (${new Date(backupItem.saved_at).toLocaleString('ko-KR')}, 카드 ${backupItem.card_count}건)을 복원하시겠습니까?`
+    );
+    if (!confirmed) return;
+
+    setRestoringId(backupItem.id);
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      const restoredAircraft = backupItem.aircraft_no;
+      const savedCards = backupItem.data?.cards || [];
+      const savedItems = backupItem.data?.checklist_items || [];
+      const savedLogs = backupItem.data?.logs || [];
+
+      const updatedList = Array.from(new Set([...aircraftList, restoredAircraft]));
+      saveAircraftList(updatedList);
+
+      // 상위 카드(parent_id === null) 먼저 넣고, 하위 카드(parent_id !== null) 순서대로 복원
+      const parentCards = savedCards.filter((c) => !c.parent_id);
+      const childCards = savedCards.filter((c) => !!c.parent_id);
+
+      if (parentCards.length > 0) {
+        const { error: pErr } = await supabase
+          .from('job_cards')
+          .upsert(parentCards, { onConflict: 'aircraft_no,card_no' });
+        if (pErr) throw pErr;
+      }
+
+      if (childCards.length > 0) {
+        const { error: cErr } = await supabase
+          .from('job_cards')
+          .upsert(childCards, { onConflict: 'aircraft_no,card_no' });
+        if (cErr) throw cErr;
+      }
+
+      if (savedItems.length > 0) {
+        const { error: iErr } = await supabase
+          .from('card_checklist_items')
+          .upsert(savedItems, { onConflict: 'id' });
+        if (iErr) throw iErr;
+      }
+
+      if (savedLogs.length > 0) {
+        const logsWithoutId = savedLogs.map(({ id: _ignore, ...rest }) => rest);
+        const { error: lErr } = await supabase.from('activity_logs').insert(logsWithoutId);
+        if (lErr) throw lErr;
+      }
+
+      setActiveAircraft(restoredAircraft);
+      await loadAircraftWorkspace(restoredAircraft);
+      setNoticeMsg(`'${restoredAircraft}' 백업 데이터가 복원되었습니다.`);
+    } catch (err) {
+      setErrorMsg(err.message || '백업 복원 중 오류가 발생했습니다.');
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
+  // 현재 호기 백업 JSON 파일 다운로드
+  const handleDownloadBackupJson = (backupItem) => {
+    const blob = new Blob([JSON.stringify(backupItem, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const dateStr = new Date(backupItem.saved_at).toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `backup_${backupItem.aircraft_no}_${dateStr}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const writeLog = useCallback(
     async ({ cardId = null, cardNo, actionType, detail, actor = '현장작업자' }) => {
       await supabase.from('activity_logs').insert([
@@ -92,17 +285,13 @@ export default function App() {
     [activeAircraft]
   );
 
-  // 현재 선택된 호기 전용 창 데이터만 조회
   const loadAircraftWorkspace = useCallback(async (aircraftNo) => {
     setLoading(true);
     setErrorMsg('');
     setSelectedCardId(null);
 
     try {
-      // DB에 등록된 다른 호기 번호들도 목록에 자동 반영
-      const { data: allAircraftRows } = await supabase
-        .from('job_cards')
-        .select('aircraft_no');
+      const { data: allAircraftRows } = await supabase.from('job_cards').select('aircraft_no');
 
       if (allAircraftRows && allAircraftRows.length > 0) {
         const dbAircrafts = allAircraftRows.map((r) => r.aircraft_no);
@@ -175,11 +364,11 @@ export default function App() {
     loadAircraftWorkspace(activeAircraft);
   }, [activeAircraft, loadAircraftWorkspace]);
 
-  // 현재 호기 창에 S4 정기 -SM 마스터 카드 86건 일괄 등록
   const handleBulkSeedMasterCards = async () => {
     if (seeding) return;
     setSeeding(true);
     setErrorMsg('');
+    setNoticeMsg('');
 
     try {
       const payload = MASTER_S4_SM_CARDS.map((item, idx) => ({
@@ -209,6 +398,7 @@ export default function App() {
       });
 
       await loadAircraftWorkspace(activeAircraft);
+      setNoticeMsg(`${activeAircraft} 창에 S4 마스터 카드 ${payload.length}건이 등록되었습니다.`);
     } catch (err) {
       setErrorMsg(err.message || '마스터 카드 일괄 등록 중 오류가 발생했습니다.');
     } finally {
@@ -415,9 +605,10 @@ export default function App() {
     [cards, selectedCardId]
   );
 
+  const canDeleteActiveAircraft = !DEFAULT_AIRCRAFTS.includes(activeAircraft);
+
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
-      {/* 상단 호기 전용 창 전환 + 새 호기(3호기, 4호기...) 추가 헤더 */}
       <header className="sticky top-0 z-20 border-b border-slate-200 bg-white px-4 py-3 shadow-sm">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
           <div>
@@ -447,7 +638,6 @@ export default function App() {
               );
             })}
 
-            {/* 새 호기(예: 3호기, 4호기) 바로 추가하는 입력창 */}
             <form onSubmit={handleAddAircraft} className="flex items-center gap-1.5 pl-1">
               <input
                 type="text"
@@ -463,6 +653,17 @@ export default function App() {
                 + 호기 추가
               </button>
             </form>
+
+            {canDeleteActiveAircraft && (
+              <button
+                type="button"
+                disabled={deletingAircraft}
+                onClick={() => handleDeleteAircraft(activeAircraft)}
+                className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+              >
+                {deletingAircraft ? '삭제 중...' : `${activeAircraft} 삭제`}
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -471,6 +672,12 @@ export default function App() {
         {errorMsg && (
           <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
             {errorMsg}
+          </div>
+        )}
+
+        {noticeMsg && (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+            {noticeMsg}
           </div>
         )}
 
@@ -721,6 +928,49 @@ export default function App() {
                   </li>
                 ))}
               </ul>
+            </div>
+
+            {/* 삭제 백업 & 복원 영역 */}
+            <div className="rounded-xl bg-white p-4 shadow-sm">
+              <h2 className="mb-2 text-sm font-bold">삭제 백업 & 복원</h2>
+              {backups.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  호기를 삭제하면 삭제 직전 데이터가 이곳에 자동 백업됩니다.
+                </p>
+              ) : (
+                <ul className="space-y-2 text-xs">
+                  {backups.map((b) => (
+                    <li
+                      key={b.id}
+                      className="rounded-lg border border-slate-200 bg-slate-50 p-2.5"
+                    >
+                      <div className="font-bold text-slate-800">
+                        {b.aircraft_no} (카드 {b.card_count}건)
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {new Date(b.saved_at).toLocaleString('ko-KR')}
+                      </div>
+                      <div className="mt-2 flex gap-1.5">
+                        <button
+                          type="button"
+                          disabled={restoringId === b.id}
+                          onClick={() => handleRestoreBackup(b)}
+                          className="rounded bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                        >
+                          {restoringId === b.id ? '복원 중...' : '복원'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadBackupJson(b)}
+                          className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                        >
+                          파일 저장
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           </aside>
         </div>

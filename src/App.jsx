@@ -79,6 +79,14 @@ function getStatusDateSummary(card) {
   return parts.join(' · ');
 }
 
+function getCardStartDate(c) {
+  return c.actual_start || c.hold_start || c.close_date || '';
+}
+
+function getCardEndDate(c) {
+  return c.close_date || c.hold_start || c.actual_start || '';
+}
+
 export default function App() {
   const [aircraftList, setAircraftList] = useState(() => {
     try {
@@ -615,7 +623,6 @@ export default function App() {
     }
   };
 
-  // 상태 변경 시 상태별 날짜(착수일/보류일/종료일) 자동 기록
   const handleStatusChange = async (card, nextStatus) => {
     setErrorMsg('');
     const today = new Date().toISOString().slice(0, 10);
@@ -776,7 +783,6 @@ export default function App() {
     await loadAircraftWorkspace(activeAircraft);
   };
 
-  // 체크 시 완료일시(completed_at) 저장 & 공정률(%) 반영
   const handleToggleChecklistItem = async (card, item) => {
     const nextDone = !item.is_done;
     const nowIso = new Date().toISOString();
@@ -851,21 +857,59 @@ export default function App() {
     });
   }, [mainCards, childrenByParent, zoneFilter, statusFilter, searchQuery]);
 
-  // 간트차트용 데이터 계산 (실제 착수일/보류일/종료일 기준 + 날짜 표시)
+  // 간트차트용 데이터 계산 (상위 카드별 하위카드 접기/펼치기 지원 + 날짜 표시)
   const ganttData = useMemo(() => {
-    const visibleCards = filteredMainCards.flatMap((main) => [
-      main,
-      ...(childrenByParent[main.id] || []),
-    ]);
+    const rows = [];
+    for (const main of filteredMainCards) {
+      const kids = childrenByParent[main.id] || [];
+      const expanded = isParentExpanded(main.id);
+      const groupCards = expanded ? [main] : [main, ...kids];
 
-    const getStartDate = (c) => c.actual_start || c.hold_start || c.close_date || '';
-    const getEndDate = (c) => c.close_date || c.hold_start || c.actual_start || '';
+      const groupStarts = groupCards.map(getCardStartDate).filter(Boolean);
+      const groupEnds = groupCards.map(getCardEndDate).filter(Boolean);
 
-    const datedCards = visibleCards.filter((c) => getStartDate(c) || getEndDate(c));
-    if (datedCards.length === 0) {
+      const aggStart = groupStarts.length > 0 ? groupStarts.slice().sort()[0] : '';
+      const aggEnd = groupEnds.length > 0 ? groupEnds.slice().sort().slice(-1)[0] : '';
+
+      const allGroupItems = [main, ...kids].flatMap((c) => checklists[c.id] || []);
+      const groupDone = allGroupItems.filter((i) => i.is_done).length;
+      const groupPct = getCardProgressPct(groupDone, allGroupItems.length, main.status);
+
+      rows.push({
+        card: main,
+        isChild: false,
+        childCount: kids.length,
+        expanded,
+        startRaw: aggStart,
+        endRaw: aggEnd,
+        pct: groupPct,
+        status: main.status,
+      });
+
+      if (expanded && kids.length > 0) {
+        for (const child of kids) {
+          const cItems = checklists[child.id] || [];
+          const cDone = cItems.filter((i) => i.is_done).length;
+          const cPct = getCardProgressPct(cDone, cItems.length, child.status);
+          rows.push({
+            card: child,
+            isChild: true,
+            childCount: 0,
+            expanded: false,
+            startRaw: getCardStartDate(child),
+            endRaw: getCardEndDate(child),
+            pct: cPct,
+            status: child.status,
+          });
+        }
+      }
+    }
+
+    const datedRows = rows.filter((r) => r.startRaw || r.endRaw);
+    if (datedRows.length === 0) {
       return {
-        items: visibleCards.slice(0, 12).map((c) => ({
-          card: c,
+        items: rows.slice(0, 15).map((r) => ({
+          ...r,
           hasDates: false,
           leftPct: 0,
           widthPct: 0,
@@ -875,16 +919,14 @@ export default function App() {
       };
     }
 
-    const timestamps = datedCards.flatMap((c) => {
+    const timestamps = datedRows.flatMap((r) => {
       const list = [];
-      const s = getStartDate(c);
-      const e = getEndDate(c);
-      if (s) {
-        const t = new Date(`${s}T00:00:00`).getTime();
+      if (r.startRaw) {
+        const t = new Date(`${r.startRaw}T00:00:00`).getTime();
         if (!Number.isNaN(t)) list.push(t);
       }
-      if (e) {
-        const t = new Date(`${e}T00:00:00`).getTime();
+      if (r.endRaw) {
+        const t = new Date(`${r.endRaw}T00:00:00`).getTime();
         if (!Number.isNaN(t)) list.push(t);
       }
       return list;
@@ -895,20 +937,20 @@ export default function App() {
     const dayMs = 24 * 60 * 60 * 1000;
     const totalSpan = Math.max(dayMs, maxTs - minTs + dayMs);
 
-    const items = visibleCards.map((c) => {
-      const startRaw = getStartDate(c);
-      const endRaw = getEndDate(c);
-      if (!startRaw && !endRaw) {
+    const items = rows.map((r) => {
+      if (!r.startRaw && !r.endRaw) {
         return {
-          card: c,
+          ...r,
           hasDates: false,
           leftPct: 0,
           widthPct: 0,
           dateLabel: '작업일 미기록',
         };
       }
-      const sTs = new Date(`${startRaw}T00:00:00`).getTime();
-      const eTs = new Date(`${endRaw}T00:00:00`).getTime();
+      const s = r.startRaw || r.endRaw;
+      const e = r.endRaw || r.startRaw;
+      const sTs = new Date(`${s}T00:00:00`).getTime();
+      const eTs = new Date(`${e}T00:00:00`).getTime();
       const safeStart = Number.isNaN(sTs) ? minTs : Math.min(sTs, eTs || sTs);
       const safeEnd = Number.isNaN(eTs) ? safeStart : Math.max(sTs, eTs);
 
@@ -917,12 +959,12 @@ export default function App() {
       const widthPct = Math.max(6, Math.min(100 - leftPct, rawWidthPct));
 
       const dateLabel =
-        startRaw && endRaw && startRaw !== endRaw
-          ? `${formatShortDate(startRaw)} ~ ${formatShortDate(endRaw)}`
-          : formatShortDate(startRaw || endRaw);
+        s && e && s !== e
+          ? `${formatShortDate(s)} ~ ${formatShortDate(e)}`
+          : formatShortDate(s || e);
 
       return {
-        card: c,
+        ...r,
         hasDates: true,
         leftPct,
         widthPct,
@@ -936,7 +978,7 @@ export default function App() {
         new Date(maxTs)
       )}`,
     };
-  }, [filteredMainCards, childrenByParent]);
+  }, [filteredMainCards, childrenByParent, checklists, isParentExpanded]);
 
   const selectedChecklistItems = selectedCard ? checklists[selectedCard.id] || [] : [];
   const selectedDoneCount = selectedChecklistItems.filter((i) => i.is_done).length;
@@ -1049,6 +1091,7 @@ export default function App() {
           </div>
         </section>
 
+        {/* 간트차트 (하위카드 접기/펼치기 + 날짜 함께 표시) */}
         {showGantt && (
           <section className="rounded-xl bg-white p-4 shadow-sm">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1079,66 +1122,102 @@ export default function App() {
                 표시할 작업 데이터가 없습니다.
               </div>
             ) : (
-              <div className="space-y-2">
-                {ganttData.items.map(({ card, hasDates, leftPct, widthPct, dateLabel }) => {
-                  const cItems = checklists[card.id] || [];
-                  const cDone = cItems.filter((i) => i.is_done).length;
-                  const cPct = getCardProgressPct(cDone, cItems.length, card.status);
-                  const barColor =
-                    card.status === 'Closed'
-                      ? 'bg-emerald-600'
-                      : card.status === 'Hold'
-                      ? 'bg-amber-500'
-                      : 'bg-blue-600';
+              <div className="space-y-1.5">
+                {ganttData.items.map(
+                  ({
+                    card,
+                    isChild,
+                    childCount,
+                    expanded,
+                    hasDates,
+                    leftPct,
+                    widthPct,
+                    dateLabel,
+                    pct,
+                    status,
+                  }) => {
+                    const barColor =
+                      status === 'Closed'
+                        ? 'bg-emerald-600'
+                        : status === 'Hold'
+                        ? 'bg-amber-500'
+                        : 'bg-blue-600';
 
-                  return (
-                    <div
-                      key={card.id}
-                      onClick={() => setSelectedCardId(card.id)}
-                      className={`grid cursor-pointer grid-cols-1 items-center gap-2 rounded-lg border px-3 py-2 text-xs transition sm:grid-cols-12 ${
-                        selectedCardId === card.id
-                          ? 'border-blue-300 bg-blue-50/60'
-                          : 'border-slate-100 bg-slate-50/70 hover:bg-slate-100/70'
-                      }`}
-                    >
-                      <div className="sm:col-span-4">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate font-bold text-slate-800">{card.card_no}</span>
-                          <span className="shrink-0 rounded bg-white px-1.5 py-0.5 text-[11px] font-bold text-blue-700 ring-1 ring-slate-200">
-                            {cPct}%
-                          </span>
-                        </div>
-                        <div className="truncate text-[11px] text-slate-500">{card.description}</div>
-                      </div>
-
-                      <div className="sm:col-span-3">
-                        <div className="font-semibold text-slate-700">{dateLabel}</div>
-                        <div className="text-[11px] text-slate-500">
-                          상태: {card.status}
-                          {getStatusDateSummary(card) ? ` · ${getStatusDateSummary(card)}` : ''}
-                        </div>
-                      </div>
-
-                      <div className="sm:col-span-5">
-                        <div className="relative h-5 w-full overflow-hidden rounded-md bg-slate-200/80">
-                          {hasDates ? (
-                            <div
-                              style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                              className={`absolute top-0.5 flex h-4 items-center justify-between overflow-hidden rounded px-1.5 text-[10px] font-bold text-white ${barColor}`}
-                            >
-                              <span className="truncate">{dateLabel}</span>
-                              <span className="ml-1 shrink-0">{cPct}%</span>
+                    return (
+                      <div
+                        key={card.id}
+                        onClick={() => setSelectedCardId(card.id)}
+                        className={`grid cursor-pointer grid-cols-1 items-center gap-2 rounded-lg border px-3 py-2 text-xs transition sm:grid-cols-12 ${
+                          isChild ? 'ml-4 border-blue-100 bg-slate-50/90' : 'border-slate-100 bg-white'
+                        } ${
+                          selectedCardId === card.id
+                            ? 'ring-2 ring-blue-400 bg-blue-50/50'
+                            : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="sm:col-span-4">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              {!isChild && childCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleExpandParent(card.id);
+                                  }}
+                                  className="shrink-0 rounded border border-slate-300 bg-slate-50 px-1.5 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-200"
+                                  title={expanded ? '하위카드 접기' : '하위카드 펼치기'}
+                                >
+                                  {expanded ? '▼' : '▶'} {childCount}
+                                </button>
+                              )}
+                              {isChild && (
+                                <span className="shrink-0 text-[11px] font-bold text-blue-500">
+                                  └
+                                </span>
+                              )}
+                              <span className="truncate font-bold text-slate-800">
+                                {card.card_no}
+                              </span>
                             </div>
-                          ) : (
-                            <div className="flex h-full items-center px-2 text-[10px] text-slate-400">
-                              착수/종료일 기록 시 막대 표시
-                            </div>
-                          )}
+                            <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-bold text-blue-700">
+                              {pct}%
+                            </span>
+                          </div>
+                          <div className="truncate text-[11px] text-slate-500">
+                            {card.description}
+                          </div>
+                        </div>
+
+                        <div className="sm:col-span-3">
+                          <div className="font-semibold text-slate-700">{dateLabel}</div>
+                          <div className="text-[11px] text-slate-500">
+                            상태: {status}
+                            {getStatusDateSummary(card) ? ` · ${getStatusDateSummary(card)}` : ''}
+                          </div>
+                        </div>
+
+                        <div className="sm:col-span-5">
+                          <div className="relative h-5 w-full overflow-hidden rounded-md bg-slate-200/80">
+                            {hasDates ? (
+                              <div
+                                style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                                className={`absolute top-0.5 flex h-4 items-center justify-between overflow-hidden rounded px-1.5 text-[10px] font-bold text-white ${barColor}`}
+                              >
+                                <span className="truncate">{dateLabel}</span>
+                                <span className="ml-1 shrink-0">{pct}%</span>
+                              </div>
+                            ) : (
+                              <div className="flex h-full items-center px-2 text-[10px] text-slate-400">
+                                착수/종료일 기록 시 막대 표시
+                              </div>
+                            )}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  }
+                )}
               </div>
             )}
           </section>

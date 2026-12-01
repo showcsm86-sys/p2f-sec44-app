@@ -5,8 +5,24 @@ import { MASTER_S4_SM_CARDS } from './data/masterS4Cards';
 const DEFAULT_AIRCRAFTS = ['1호기', '2호기'];
 const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'QA대기', 'Closed'];
 const ZONE_OPTIONS = ['전체', 'Center Tank', 'Pressure Deck', 'Wheel Well'];
+const CARD_ZONE_OPTIONS = ['Center Tank', 'Pressure Deck', 'Wheel Well'];
+const DELAY_TAG_OPTIONS = ['없음', '자재/패스너 대기', '엔지니어링(NRC/EO)', '장비/툴링', '인력/작업순서', '기타'];
 const STORAGE_AIRCRAFT_KEY = 'p2f_sec44_aircraft_list_v1';
 const STORAGE_BACKUP_KEY = 'p2f_sec44_aircraft_backups_v1';
+
+function getWorkStageLabel(doneCount, totalCount, status) {
+  if (status === 'Closed') return '완료(Closed)';
+  if (status === 'Hold') return '보류(Hold)';
+  if (totalCount === 0) {
+    return status === '대기' ? '착수 전(0%)' : '진행 공정 확인 필요';
+  }
+  const pct = Math.round((doneCount / totalCount) * 100);
+  if (pct === 0) return `착수 전 (0% · ${doneCount}/${totalCount})`;
+  if (pct < 40) return `초기 분해/점검 (${pct}% · ${doneCount}/${totalCount})`;
+  if (pct < 80) return `조립/체결 진행중 (${pct}% · ${doneCount}/${totalCount})`;
+  if (pct < 100) return `마무리/검사 직전 (${pct}% · ${doneCount}/${totalCount})`;
+  return `체크 완료 · QA/종료 대기 (100% · ${doneCount}/${totalCount})`;
+}
 
 export default function App() {
   const [aircraftList, setAircraftList] = useState(() => {
@@ -14,12 +30,10 @@ export default function App() {
       const saved = localStorage.getItem(STORAGE_AIRCRAFT_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
-        }
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
       }
     } catch {
-      // 무시하고 기본값 사용
+      // 무시
     }
     return DEFAULT_AIRCRAFTS;
   });
@@ -44,10 +58,25 @@ export default function App() {
   const [checklists, setChecklists] = useState({});
   const [logs, setLogs] = useState([]);
 
+  const [expandedParentIds, setExpandedParentIds] = useState({});
   const [zoneFilter, setZoneFilter] = useState('전체');
   const [statusFilter, setStatusFilter] = useState('전체');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCardId, setSelectedCardId] = useState(null);
+
+  // 선택 카드 상세 편집용 상태 (이전 셋업 필드 통합)
+  const [editForm, setEditForm] = useState({
+    assignee: '',
+    zone: 'Center Tank',
+    sta: '',
+    bl: '',
+    delay_tag: '없음',
+    delay_sub: '해당없음',
+    next_ac_improve: false,
+    plan_start: '',
+    plan_end: '',
+    note: '',
+  });
 
   const [loading, setLoading] = useState(true);
   const [seeding, setSeeding] = useState(false);
@@ -63,7 +92,20 @@ export default function App() {
     zone: 'Center Tank',
     sta: '',
     bl: '',
+    assignee: '',
   });
+
+  const toggleExpandParent = useCallback((parentId) => {
+    setExpandedParentIds((prev) => ({
+      ...prev,
+      [parentId]: prev[parentId] === false ? true : false,
+    }));
+  }, []);
+
+  const isParentExpanded = useCallback(
+    (parentId) => expandedParentIds[parentId] !== false,
+    [expandedParentIds]
+  );
 
   const saveAircraftList = useCallback((nextList) => {
     const cleaned = Array.from(
@@ -74,7 +116,7 @@ export default function App() {
     try {
       localStorage.setItem(STORAGE_AIRCRAFT_KEY, JSON.stringify(cleaned));
     } catch {
-      // 저장소 제한 시 무시
+      // 무시
     }
   }, []);
 
@@ -83,11 +125,10 @@ export default function App() {
     try {
       localStorage.setItem(STORAGE_BACKUP_KEY, JSON.stringify(nextBackups));
     } catch {
-      // 저장소 제한 시 무시
+      // 무시
     }
   }, []);
 
-  // 새 호기(3호기, 4호기 등) 창 추가
   const handleAddAircraft = (e) => {
     e.preventDefault();
     setErrorMsg('');
@@ -102,7 +143,6 @@ export default function App() {
     setNoticeMsg(`'${name}' 전용 작업창이 추가되었습니다.`);
   };
 
-  // 호기 삭제 전 데이터 백업 스냅샷 생성
   const createAircraftBackupSnapshot = async (targetAircraft) => {
     const { data: targetCards, error: cardErr } = await supabase
       .from('job_cards')
@@ -142,7 +182,6 @@ export default function App() {
     };
   };
 
-  // 호기 삭제 (경고 확인 + 자동 백업 + DB 삭제)
   const handleDeleteAircraft = async (targetAircraft) => {
     if (DEFAULT_AIRCRAFTS.includes(targetAircraft)) {
       setErrorMsg(`${targetAircraft}는 기본 호기이므로 삭제할 수 없습니다.`);
@@ -193,7 +232,6 @@ export default function App() {
     }
   };
 
-  // 백업에서 호기 및 카드 복원
   const handleRestoreBackup = async (backupItem) => {
     if (!backupItem || restoringId) return;
     const confirmed = window.confirm(
@@ -214,7 +252,6 @@ export default function App() {
       const updatedList = Array.from(new Set([...aircraftList, restoredAircraft]));
       saveAircraftList(updatedList);
 
-      // 상위 카드(parent_id === null) 먼저 넣고, 하위 카드(parent_id !== null) 순서대로 복원
       const parentCards = savedCards.filter((c) => !c.parent_id);
       const childCards = savedCards.filter((c) => !!c.parent_id);
 
@@ -255,7 +292,6 @@ export default function App() {
     }
   };
 
-  // 현재 호기 백업 JSON 파일 다운로드
   const handleDownloadBackupJson = (backupItem) => {
     const blob = new Blob([JSON.stringify(backupItem, null, 2)], {
       type: 'application/json',
@@ -364,6 +400,72 @@ export default function App() {
     loadAircraftWorkspace(activeAircraft);
   }, [activeAircraft, loadAircraftWorkspace]);
 
+  const selectedCard = useMemo(
+    () => cards.find((c) => c.id === selectedCardId) || null,
+    [cards, selectedCardId]
+  );
+
+  // 선택한 카드의 기존 필드 값을 편집 폼에 동기화
+  useEffect(() => {
+    if (!selectedCard) return;
+    setEditForm({
+      assignee: selectedCard.assignee || '',
+      zone: selectedCard.zone || 'Center Tank',
+      sta: selectedCard.sta || '',
+      bl: selectedCard.bl || '',
+      delay_tag: selectedCard.delay_tag || '없음',
+      delay_sub: selectedCard.delay_sub || '해당없음',
+      next_ac_improve: !!selectedCard.next_ac_improve,
+      plan_start: selectedCard.plan_start || '',
+      plan_end: selectedCard.plan_end || '',
+      note: selectedCard.note || '',
+    });
+  }, [selectedCard]);
+
+  // 카드 상세 필드 저장 (담당자, Zone, STA/BL, 지연사유, 일정, 차기호기개선, 메모)
+  const handleSaveCardDetails = async (e) => {
+    e.preventDefault();
+    if (!selectedCard) return;
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    const payload = {
+      assignee: editForm.assignee.trim(),
+      zone: editForm.zone,
+      sta: editForm.sta.trim(),
+      bl: editForm.bl.trim(),
+      delay_tag: editForm.delay_tag,
+      delay_sub: editForm.delay_sub.trim() || '해당없음',
+      next_ac_improve: !!editForm.next_ac_improve,
+      plan_start: editForm.plan_start || null,
+      plan_end: editForm.plan_end || null,
+      note: editForm.note,
+      updated_at: new Date().toISOString(),
+    };
+
+    const { error } = await supabase
+      .from('job_cards')
+      .update(payload)
+      .eq('id', selectedCard.id)
+      .eq('aircraft_no', activeAircraft);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    await writeLog({
+      cardId: selectedCard.id,
+      cardNo: selectedCard.card_no,
+      actionType: payload.delay_tag !== '없음' ? 'HOLD' : 'NOTE',
+      detail: `상세 저장 (담당:${payload.assignee || '-'}, 지연:${payload.delay_tag}, 일정:${payload.plan_start || '-'}~${payload.plan_end || '-'})`,
+      actor: payload.assignee || '현장작업자',
+    });
+
+    setNoticeMsg(`[${selectedCard.card_no}] 상세 정보가 저장되었습니다.`);
+    await loadAircraftWorkspace(activeAircraft);
+  };
+
   const handleBulkSeedMasterCards = async () => {
     if (seeding) return;
     setSeeding(true);
@@ -408,10 +510,13 @@ export default function App() {
 
   const handleStatusChange = async (card, nextStatus) => {
     setErrorMsg('');
+    const today = new Date().toISOString().slice(0, 10);
     const updates = {
       status: nextStatus,
       updated_at: new Date().toISOString(),
-      ...(nextStatus === 'Closed' ? { close_date: new Date().toISOString().slice(0, 10) } : {}),
+      ...(nextStatus === '진행중' && !card.actual_start ? { actual_start: today } : {}),
+      ...(nextStatus === 'Hold' ? { hold_start: today } : {}),
+      ...(nextStatus === 'Closed' ? { close_date: today } : {}),
     };
 
     const { error } = await supabase
@@ -428,31 +533,9 @@ export default function App() {
     await writeLog({
       cardId: card.id,
       cardNo: card.card_no,
-      actionType: 'STATUS',
+      actionType: nextStatus === 'Hold' ? 'HOLD' : 'STATUS',
       detail: `상태 변경: ${card.status} → ${nextStatus}`,
-    });
-
-    await loadAircraftWorkspace(activeAircraft);
-  };
-
-  const handleNoteSave = async (card, noteText) => {
-    setErrorMsg('');
-    const { error } = await supabase
-      .from('job_cards')
-      .update({ note: noteText, updated_at: new Date().toISOString() })
-      .eq('id', card.id)
-      .eq('aircraft_no', activeAircraft);
-
-    if (error) {
-      setErrorMsg(error.message);
-      return;
-    }
-
-    await writeLog({
-      cardId: card.id,
-      cardNo: card.card_no,
-      actionType: 'NOTE',
-      detail: `메모 업데이트: ${noteText || '(내용 없음)'}`,
+      actor: card.assignee || '현장작업자',
     });
 
     await loadAircraftWorkspace(activeAircraft);
@@ -479,6 +562,7 @@ export default function App() {
           zone: newChildForm.zone,
           sta: newChildForm.sta.trim(),
           bl: newChildForm.bl.trim(),
+          assignee: newChildForm.assignee.trim(),
           card_no: newChildForm.card_no.trim(),
           description: newChildForm.description.trim(),
           status: '대기',
@@ -493,11 +577,14 @@ export default function App() {
       return;
     }
 
+    setExpandedParentIds((prev) => ({ ...prev, [newChildForm.parent_id]: true }));
+
     await writeLog({
       cardId: inserted.id,
       cardNo: inserted.card_no,
       actionType: 'STATUS',
       detail: `하위 카드 생성 (상위: ${parent?.card_no || '-'})`,
+      actor: newChildForm.assignee.trim() || '현장작업자',
     });
 
     setNewChildForm({
@@ -507,6 +594,7 @@ export default function App() {
       zone: 'Center Tank',
       sta: '',
       bl: '',
+      assignee: '',
     });
 
     await loadAircraftWorkspace(activeAircraft);
@@ -536,6 +624,7 @@ export default function App() {
       cardNo: card.card_no,
       actionType: 'CHECKLIST',
       detail: `체크리스트 추가: ${title}`,
+      actor: card.assignee || '현장작업자',
     });
 
     setNewChecklistTitle('');
@@ -544,11 +633,13 @@ export default function App() {
 
   const handleToggleChecklistItem = async (card, item) => {
     const nextDone = !item.is_done;
+    const nowIso = new Date().toISOString();
     const { error } = await supabase
       .from('card_checklist_items')
       .update({
         is_done: nextDone,
-        completed_at: nextDone ? new Date().toISOString() : null,
+        completed_by: nextDone ? card.assignee || '현장작업자' : '',
+        completed_at: nextDone ? nowIso : null,
       })
       .eq('id', item.id);
 
@@ -557,13 +648,21 @@ export default function App() {
       return;
     }
 
+    const currentItems = checklists[card.id] || [];
+    const nextDoneCount = currentItems.filter((i) =>
+      i.id === item.id ? nextDone : i.is_done
+    ).length;
+    const stageText = getWorkStageLabel(nextDoneCount, currentItems.length, card.status);
+
     await writeLog({
       cardId: card.id,
       cardNo: card.card_no,
       actionType: 'CHECKLIST',
-      detail: `체크리스트 ${nextDone ? '완료' : '해제'}: ${item.title}`,
+      detail: `체크리스트 ${nextDone ? '완료' : '해제'}: ${item.title} → 작업공정: ${stageText}`,
+      actor: card.assignee || '현장작업자',
     });
 
+    setNoticeMsg(`[${card.card_no}] 현재 작업공정: ${stageText}`);
     await loadAircraftWorkspace(activeAircraft);
   };
 
@@ -593,22 +692,29 @@ export default function App() {
           (c) =>
             c.card_no.toLowerCase().includes(q) ||
             c.description.toLowerCase().includes(q) ||
-            (c.sta || '').toLowerCase().includes(q)
+            (c.sta || '').toLowerCase().includes(q) ||
+            (c.assignee || '').toLowerCase().includes(q)
         );
 
       return matchesZone && matchesStatus && matchesQuery;
     });
   }, [mainCards, childrenByParent, zoneFilter, statusFilter, searchQuery]);
 
-  const selectedCard = useMemo(
-    () => cards.find((c) => c.id === selectedCardId) || null,
-    [cards, selectedCardId]
-  );
+  const selectedChecklistItems = selectedCard ? checklists[selectedCard.id] || [] : [];
+  const selectedDoneCount = selectedChecklistItems.filter((i) => i.is_done).length;
+  const selectedPct =
+    selectedChecklistItems.length > 0
+      ? Math.round((selectedDoneCount / selectedChecklistItems.length) * 100)
+      : 0;
+  const selectedStageLabel = selectedCard
+    ? getWorkStageLabel(selectedDoneCount, selectedChecklistItems.length, selectedCard.status)
+    : '';
 
   const canDeleteActiveAircraft = !DEFAULT_AIRCRAFTS.includes(activeAircraft);
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
+      {/* 호기 전용 창 헤더 + 호기 추가/삭제 */}
       <header className="sticky top-0 z-20 border-b border-slate-200 bg-white px-4 py-3 shadow-sm">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
           <div>
@@ -681,6 +787,7 @@ export default function App() {
           </div>
         )}
 
+        {/* S4 정기 -SM 마스터 86건 일괄 등록 */}
         <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-white p-4 shadow-sm">
           <div>
             <div className="text-sm font-bold">{activeAircraft} 기본 작업카드(S4 정기 -SM 86건)</div>
@@ -698,12 +805,13 @@ export default function App() {
           </button>
         </section>
 
+        {/* 검색 및 필터 */}
         <section className="grid grid-cols-1 gap-2 rounded-xl bg-white p-3 shadow-sm sm:grid-cols-3">
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={`${activeAircraft} 카드번호, 작업명, STA 검색`}
+            placeholder={`${activeAircraft} 카드번호, 작업명, STA, 담당자 검색`}
             className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
           />
           <select
@@ -731,6 +839,7 @@ export default function App() {
           </select>
         </section>
 
+        {/* 하위 카드(-SM1~6) 추가 폼 (STA/BL/담당자 포함) */}
         <form
           onSubmit={handleAddChildCard}
           className="grid grid-cols-1 gap-2 rounded-xl bg-white p-3 shadow-sm sm:grid-cols-6"
@@ -767,9 +876,43 @@ export default function App() {
           >
             하위 카드 추가
           </button>
+
+          <select
+            value={newChildForm.zone}
+            onChange={(e) => setNewChildForm((prev) => ({ ...prev, zone: e.target.value }))}
+            className="rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
+          >
+            {CARD_ZONE_OPTIONS.map((z) => (
+              <option key={z} value={z}>
+                {z}
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            value={newChildForm.sta}
+            onChange={(e) => setNewChildForm((prev) => ({ ...prev, sta: e.target.value }))}
+            placeholder="STA (예: STA 1308)"
+            className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+          />
+          <input
+            type="text"
+            value={newChildForm.bl}
+            onChange={(e) => setNewChildForm((prev) => ({ ...prev, bl: e.target.value }))}
+            placeholder="BL (예: LBL/RBL)"
+            className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+          />
+          <input
+            type="text"
+            value={newChildForm.assignee}
+            onChange={(e) => setNewChildForm((prev) => ({ ...prev, assignee: e.target.value }))}
+            placeholder="담당자"
+            className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs sm:col-span-3"
+          />
         </form>
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+          {/* 좌측: 카드 계층 트리 (펼침/접기 + 공정 표시) */}
           <div className="space-y-2 lg:col-span-2">
             {loading ? (
               <div className="rounded-xl bg-white p-8 text-center text-sm text-slate-500">
@@ -782,17 +925,47 @@ export default function App() {
             ) : (
               filteredMainCards.map((main) => {
                 const kids = childrenByParent[main.id] || [];
+                const expanded = isParentExpanded(main.id);
+
+                const allGroupCards = [main, ...kids];
+                const allGroupItems = allGroupCards.flatMap((c) => checklists[c.id] || []);
+                const groupDone = allGroupItems.filter((i) => i.is_done).length;
+                const groupStage = getWorkStageLabel(groupDone, allGroupItems.length, main.status);
+
                 return (
                   <div key={main.id} className="rounded-xl bg-white p-3 shadow-sm">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setSelectedCardId(main.id)}
-                        className="text-left"
-                      >
-                        <div className="text-sm font-bold text-slate-900">{main.card_no}</div>
-                        <div className="text-xs text-slate-600">{main.description}</div>
-                      </button>
+                      <div className="flex items-start gap-2">
+                        {kids.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => toggleExpandParent(main.id)}
+                            className="mt-0.5 rounded border border-slate-300 bg-slate-50 px-1.5 py-0.5 text-xs font-bold text-slate-700 hover:bg-slate-200"
+                            title={expanded ? '하위 메뉴 접기' : '하위 메뉴 펼치기'}
+                          >
+                            {expanded ? '▼' : '▶'} {kids.length}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedCardId(main.id);
+                            if (kids.length > 0) toggleExpandParent(main.id);
+                          }}
+                          className="text-left"
+                        >
+                          <div className="text-sm font-bold text-slate-900">{main.card_no}</div>
+                          <div className="text-xs text-slate-600">{main.description}</div>
+                          <div className="mt-1 flex flex-wrap gap-2 text-[11px] font-medium text-blue-700">
+                            <span>공정: {groupStage}</span>
+                            {main.assignee && <span>· 담당: {main.assignee}</span>}
+                            {main.delay_tag && main.delay_tag !== '없음' && (
+                              <span className="text-amber-700">· 지연: {main.delay_tag}</span>
+                            )}
+                          </div>
+                        </button>
+                      </div>
+
                       <select
                         value={main.status}
                         onChange={(e) => handleStatusChange(main, e.target.value)}
@@ -806,11 +979,12 @@ export default function App() {
                       </select>
                     </div>
 
-                    {kids.length > 0 && (
+                    {kids.length > 0 && expanded && (
                       <div className="mt-2 space-y-1.5 border-l-2 border-blue-200 pl-3">
                         {kids.map((child) => {
                           const items = checklists[child.id] || [];
                           const doneCount = items.filter((i) => i.is_done).length;
+                          const childStage = getWorkStageLabel(doneCount, items.length, child.status);
                           return (
                             <div
                               key={child.id}
@@ -829,6 +1003,11 @@ export default function App() {
                                   )}
                                 </div>
                                 <div className="text-slate-500">{child.description}</div>
+                                <div className="mt-0.5 flex flex-wrap gap-2 text-[11px] font-medium text-emerald-700">
+                                  <span>공정: {childStage}</span>
+                                  {child.sta && <span>· {child.sta}</span>}
+                                  {child.assignee && <span>· 담당: {child.assignee}</span>}
+                                </div>
                               </div>
                               <select
                                 value={child.status}
@@ -853,12 +1032,13 @@ export default function App() {
             )}
           </div>
 
+          {/* 우측: 체크리스트/작업공정 + 이전 상세필드 편집 + 로그 + 백업/복원 */}
           <aside className="space-y-4">
             <div className="rounded-xl bg-white p-4 shadow-sm">
-              <h2 className="mb-2 text-sm font-bold">체크리스트 & 메모 ({activeAircraft})</h2>
+              <h2 className="mb-2 text-sm font-bold">체크리스트 & 상세 정보 ({activeAircraft})</h2>
               {!selectedCard ? (
                 <p className="text-xs text-slate-500">
-                  카드를 클릭하면 세부 체크리스트와 메모를 관리할 수 있습니다.
+                  카드를 클릭하면 체크리스트, 작업공정, 일정/지연사유/담당자/메모를 관리할 수 있습니다.
                 </p>
               ) : (
                 <div className="space-y-3">
@@ -867,8 +1047,23 @@ export default function App() {
                     <div className="text-xs text-slate-700">{selectedCard.description}</div>
                   </div>
 
+                  {/* 체크박스 연동 작업 공정 진행바 & 공정 단계 */}
+                  <div className="rounded-lg border border-blue-100 bg-blue-50/70 p-2.5">
+                    <div className="flex items-center justify-between text-xs font-bold text-slate-800">
+                      <span>{selectedStageLabel}</span>
+                      <span className="text-blue-700">{selectedPct}%</span>
+                    </div>
+                    <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                      <div
+                        className="h-full bg-blue-600 transition-all duration-200"
+                        style={{ width: `${selectedPct}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* 체크리스트 목록 */}
                   <div className="space-y-1.5">
-                    {(checklists[selectedCard.id] || []).map((item) => (
+                    {selectedChecklistItems.map((item) => (
                       <label key={item.id} className="flex items-center gap-2 text-xs">
                         <input
                           type="checkbox"
@@ -899,21 +1094,133 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div>
-                    <label className="mb-1 block text-xs font-semibold text-slate-600">현장 메모</label>
-                    <textarea
-                      key={selectedCard.id}
-                      defaultValue={selectedCard.note || ''}
-                      rows={3}
-                      onBlur={(e) => handleNoteSave(selectedCard, e.target.value)}
-                      placeholder="메모 입력 후 바깥을 누르면 저장됩니다"
-                      className="w-full rounded-lg border border-slate-300 p-2 text-xs"
-                    />
-                  </div>
+                  {/* 이전 셋업 상세 필드 폼 */}
+                  <form onSubmit={handleSaveCardDetails} className="space-y-2 border-t border-slate-200 pt-3 text-xs">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="mb-1 block font-semibold text-slate-600">담당자</label>
+                        <input
+                          type="text"
+                          value={editForm.assignee}
+                          onChange={(e) => setEditForm((p) => ({ ...p, assignee: e.target.value }))}
+                          className="w-full rounded border border-slate-300 px-2 py-1"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block font-semibold text-slate-600">Zone</label>
+                        <select
+                          value={editForm.zone}
+                          onChange={(e) => setEditForm((p) => ({ ...p, zone: e.target.value }))}
+                          className="w-full rounded border border-slate-300 px-2 py-1"
+                        >
+                          {CARD_ZONE_OPTIONS.map((z) => (
+                            <option key={z} value={z}>
+                              {z}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="mb-1 block font-semibold text-slate-600">STA</label>
+                        <input
+                          type="text"
+                          value={editForm.sta}
+                          onChange={(e) => setEditForm((p) => ({ ...p, sta: e.target.value }))}
+                          className="w-full rounded border border-slate-300 px-2 py-1"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block font-semibold text-slate-600">BL</label>
+                        <input
+                          type="text"
+                          value={editForm.bl}
+                          onChange={(e) => setEditForm((p) => ({ ...p, bl: e.target.value }))}
+                          className="w-full rounded border border-slate-300 px-2 py-1"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="mb-1 block font-semibold text-slate-600">지연사유</label>
+                        <select
+                          value={editForm.delay_tag}
+                          onChange={(e) => setEditForm((p) => ({ ...p, delay_tag: e.target.value }))}
+                          className="w-full rounded border border-slate-300 px-2 py-1"
+                        >
+                          {DELAY_TAG_OPTIONS.map((tag) => (
+                            <option key={tag} value={tag}>
+                              {tag}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block font-semibold text-slate-600">지연 세부</label>
+                        <input
+                          type="text"
+                          value={editForm.delay_sub}
+                          onChange={(e) => setEditForm((p) => ({ ...p, delay_sub: e.target.value }))}
+                          className="w-full rounded border border-slate-300 px-2 py-1"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="mb-1 block font-semibold text-slate-600">계획 시작</label>
+                        <input
+                          type="date"
+                          value={editForm.plan_start}
+                          onChange={(e) => setEditForm((p) => ({ ...p, plan_start: e.target.value }))}
+                          className="w-full rounded border border-slate-300 px-2 py-1"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block font-semibold text-slate-600">계획 종료</label>
+                        <input
+                          type="date"
+                          value={editForm.plan_end}
+                          onChange={(e) => setEditForm((p) => ({ ...p, plan_end: e.target.value }))}
+                          className="w-full rounded border border-slate-300 px-2 py-1"
+                        />
+                      </div>
+                    </div>
+
+                    <label className="flex items-center gap-2 font-semibold text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={!!editForm.next_ac_improve}
+                        onChange={(e) => setEditForm((p) => ({ ...p, next_ac_improve: e.target.checked }))}
+                      />
+                      <span>차기 호기 개선 반영</span>
+                    </label>
+
+                    <div>
+                      <label className="mb-1 block font-semibold text-slate-600">현장 메모</label>
+                      <textarea
+                        rows={3}
+                        value={editForm.note}
+                        onChange={(e) => setEditForm((p) => ({ ...p, note: e.target.value }))}
+                        className="w-full rounded border border-slate-300 p-2"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="w-full rounded-lg bg-blue-600 py-1.5 font-semibold text-white hover:bg-blue-700"
+                    >
+                      상세 정보 저장
+                    </button>
+                  </form>
                 </div>
               )}
             </div>
 
+            {/* 현재 호기 활동 로그 */}
             <div className="rounded-xl bg-white p-4 shadow-sm">
               <h2 className="mb-2 text-sm font-bold">{activeAircraft} 최근 활동 로그</h2>
               <ul className="space-y-2 text-xs">
@@ -930,7 +1237,7 @@ export default function App() {
               </ul>
             </div>
 
-            {/* 삭제 백업 & 복원 영역 */}
+            {/* 삭제 백업 & 복원 */}
             <div className="rounded-xl bg-white p-4 shadow-sm">
               <h2 className="mb-2 text-sm font-bold">삭제 백업 & 복원</h2>
               {backups.length === 0 ? (

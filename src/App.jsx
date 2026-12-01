@@ -7,21 +7,17 @@ const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'QA대기', 'Closed'];
 const ZONE_OPTIONS = ['전체', 'Center Tank', 'Pressure Deck', 'Wheel Well'];
 
 export default function App() {
-  // 현재 열려 있는 '호기 전용 창' ('1호기' | '2호기')
   const [activeAircraft, setActiveAircraft] = useState('1호기');
 
-  // 현재 호기 전용 데이터 상태 (다른 호기 카드와 섞이지 않음)
   const [cards, setCards] = useState([]);
   const [checklists, setChecklists] = useState({});
   const [logs, setLogs] = useState([]);
 
-  // 검색/필터/선택 상태
   const [zoneFilter, setZoneFilter] = useState('전체');
   const [statusFilter, setStatusFilter] = useState('전체');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCardId, setSelectedCardId] = useState(null);
 
-  // 로딩 및 작업 상태
   const [loading, setLoading] = useState(true);
   const [seeding, setSeeding] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -35,7 +31,6 @@ export default function App() {
     bl: '',
   });
 
-  // 현재 선택된 호기(activeAircraft)로만 활동 로그 남기기
   const writeLog = useCallback(
     async ({ cardId = null, cardNo, actionType, detail, actor = '현장작업자' }) => {
       await supabase.from('activity_logs').insert([
@@ -52,7 +47,6 @@ export default function App() {
     [activeAircraft]
   );
 
-  // 현재 선택된 호기 전용 창 데이터만 불러오기
   const loadAircraftWorkspace = useCallback(async (aircraftNo) => {
     setLoading(true);
     setErrorMsg('');
@@ -108,7 +102,6 @@ export default function App() {
     }
   }, []);
 
-  // 호기 창을 전환할 때마다 해당 호기 전용 공간으로 새로 불러오기
   useEffect(() => {
     setZoneFilter('전체');
     setStatusFilter('전체');
@@ -116,7 +109,6 @@ export default function App() {
     loadAircraftWorkspace(activeAircraft);
   }, [activeAircraft, loadAircraftWorkspace]);
 
-  // 현재 호기 창에 S4 정기 -SM 마스터 카드 86건 일괄 등록
   const handleBulkSeedMasterCards = async () => {
     if (seeding) return;
     setSeeding(true);
@@ -157,7 +149,6 @@ export default function App() {
     }
   };
 
-  // 카드 상태 변경
   const handleStatusChange = async (card, nextStatus) => {
     setErrorMsg('');
     const updates = {
@@ -187,7 +178,6 @@ export default function App() {
     await loadAircraftWorkspace(activeAircraft);
   };
 
-  // 메모 저장
   const handleNoteSave = async (card, noteText) => {
     setErrorMsg('');
     const { error } = await supabase
@@ -211,7 +201,6 @@ export default function App() {
     await loadAircraftWorkspace(activeAircraft);
   };
 
-  // 하위 카드(-SM1~6) 추가
   const handleAddChildCard = async (e) => {
     e.preventDefault();
     if (!newChildForm.parent_id || !newChildForm.card_no.trim() || !newChildForm.description.trim()) {
@@ -266,7 +255,6 @@ export default function App() {
     await loadAircraftWorkspace(activeAircraft);
   };
 
-  // 체크리스트 항목 추가
   const handleAddChecklistItem = async (card) => {
     const title = newChecklistTitle.trim();
     if (!title) return;
@@ -297,7 +285,6 @@ export default function App() {
     await loadAircraftWorkspace(activeAircraft);
   };
 
-  // 체크리스트 완료 토글
   const handleToggleChecklistItem = async (card, item) => {
     const nextDone = !item.is_done;
     const { error } = await supabase
@@ -323,7 +310,6 @@ export default function App() {
     await loadAircraftWorkspace(activeAircraft);
   };
 
-  // 메인(-SM)과 하위(-SM1~6) 계층 묶기
   const { mainCards, childrenByParent } = useMemo(() => {
     const mains = cards.filter((c) => !c.parent_id);
     const byParent = {};
@@ -336,7 +322,6 @@ export default function App() {
     return { mainCards: mains, childrenByParent: byParent };
   }, [cards]);
 
-  // 필터 적용
   const filteredMainCards = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return mainCards.filter((main) => {
@@ -365,7 +350,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
-      {/* 상단 호기 전용 창 전환 헤더 */}
       <header className="sticky top-0 z-20 border-b border-slate-200 bg-white px-4 py-3 shadow-sm">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
           <div>
@@ -405,7 +389,6 @@ export default function App() {
           </div>
         )}
 
-        {/* 현재 호기 창에 마스터 카드(86건) 일괄 등록 버튼 */}
         <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-white p-4 shadow-sm">
           <div>
             <div className="text-sm font-bold">{activeAircraft} 기본 작업카드(S4 정기 -SM 86건)</div>
@@ -423,7 +406,6 @@ export default function App() {
           </button>
         </section>
 
-        {/* 검색 및 필터 */}
         <section className="grid grid-cols-1 gap-2 rounded-xl bg-white p-3 shadow-sm sm:grid-cols-3">
           <input
             type="text"
@@ -457,7 +439,6 @@ export default function App() {
           </select>
         </section>
 
-        {/* 하위 카드(-SM1~6) 추가 폼 (현재 호기 창 전용) */}
         <form
           onSubmit={handleAddChildCard}
           className="grid grid-cols-1 gap-2 rounded-xl bg-white p-3 shadow-sm sm:grid-cols-6"
@@ -496,7 +477,6 @@ export default function App() {
           </button>
         </form>
 
-        {/* 본문: 좌측 카드 트리 / 우측 상세 체크리스트 & 호기 로그 */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
           <div className="space-y-2 lg:col-span-2">
             {loading ? (
@@ -581,7 +561,6 @@ export default function App() {
             )}
           </div>
 
-          {/* 우측 패널: 선택 카드 체크리스트/메모 + 현재 호기 로그 */}
           <aside className="space-y-4">
             <div className="rounded-xl bg-white p-4 shadow-sm">
               <h2 className="mb-2 text-sm font-bold">체크리스트 & 메모 ({activeAircraft})</h2>
@@ -592,4 +571,75 @@ export default function App() {
               ) : (
                 <div className="space-y-3">
                   <div>
-                    <div className="text
+                    <div className="text-xs font-bold text-blue-600">{selectedCard.card_no}</div>
+                    <div className="text-xs text-slate-700">{selectedCard.description}</div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {(checklists[selectedCard.id] || []).map((item) => (
+                      <label key={item.id} className="flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={!!item.is_done}
+                          onChange={() => handleToggleChecklistItem(selectedCard, item)}
+                        />
+                        <span className={item.is_done ? 'line-through text-slate-400' : ''}>
+                          {item.title}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={newChecklistTitle}
+                      onChange={(e) => setNewChecklistTitle(e.target.value)}
+                      placeholder="세부 체크 항목 추가"
+                      className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleAddChecklistItem(selectedCard)}
+                      className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-white"
+                    >
+                      추가
+                    </button>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-slate-600">현장 메모</label>
+                    <textarea
+                      key={selectedCard.id}
+                      defaultValue={selectedCard.note || ''}
+                      rows={3}
+                      onBlur={(e) => handleNoteSave(selectedCard, e.target.value)}
+                      placeholder="메모 입력 후 바깥을 누르면 저장됩니다"
+                      className="w-full rounded-lg border border-slate-300 p-2 text-xs"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl bg-white p-4 shadow-sm">
+              <h2 className="mb-2 text-sm font-bold">{activeAircraft} 최근 활동 로그</h2>
+              <ul className="space-y-2 text-xs">
+                {logs.map((log) => (
+                  <li key={log.id} className="border-b border-slate-100 pb-1.5">
+                    <div className="font-semibold text-slate-800">
+                      [{log.card_no}] {log.detail}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      {log.actor} · {new Date(log.created_at).toLocaleString('ko-KR')}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </aside>
+        </div>
+      </main>
+    </div>
+  );
+}

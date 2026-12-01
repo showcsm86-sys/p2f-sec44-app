@@ -2,12 +2,30 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase } from './lib/supabase';
 import { MASTER_S4_SM_CARDS } from './data/masterS4Cards';
 
-const AIRCRAFT_WINDOWS = ['1호기', '2호기'];
+const DEFAULT_AIRCRAFTS = ['1호기', '2호기'];
 const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'QA대기', 'Closed'];
 const ZONE_OPTIONS = ['전체', 'Center Tank', 'Pressure Deck', 'Wheel Well'];
+const STORAGE_AIRCRAFT_KEY = 'p2f_sec44_aircraft_list_v1';
 
 export default function App() {
-  const [activeAircraft, setActiveAircraft] = useState('1호기');
+  // 저장된 호기 목록 불러오기 (기본 1호기, 2호기 + 3호기, 4호기 등 추가된 호기)
+  const [aircraftList, setAircraftList] = useState(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_AIRCRAFT_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    } catch {
+      // 무시하고 기본값 사용
+    }
+    return DEFAULT_AIRCRAFTS;
+  });
+
+  const [activeAircraft, setActiveAircraft] = useState(() => aircraftList[0] || '1호기');
+  const [newAircraftName, setNewAircraftName] = useState('');
 
   const [cards, setCards] = useState([]);
   const [checklists, setChecklists] = useState({});
@@ -31,6 +49,33 @@ export default function App() {
     bl: '',
   });
 
+  // 호기 목록을 브라우저에 저장하고, DB에 이미 존재하는 호기도 자동 합치기
+  const saveAircraftList = useCallback((nextList) => {
+    const cleaned = Array.from(
+      new Set(nextList.map((item) => String(item || '').trim()).filter(Boolean))
+    );
+    if (cleaned.length === 0) return;
+    setAircraftList(cleaned);
+    try {
+      localStorage.setItem(STORAGE_AIRCRAFT_KEY, JSON.stringify(cleaned));
+    } catch {
+      // 저장소 제한 시 무시
+    }
+  }, []);
+
+  // 새 호기(3호기, 4호기 등) 창 추가
+  const handleAddAircraft = (e) => {
+    e.preventDefault();
+    const name = newAircraftName.trim();
+    if (!name) return;
+
+    const updated = Array.from(new Set([...aircraftList, name]));
+    saveAircraftList(updated);
+    setActiveAircraft(name);
+    setNewAircraftName('');
+  };
+
+  // 현재 선택된 호기로 활동 로그 기록
   const writeLog = useCallback(
     async ({ cardId = null, cardNo, actionType, detail, actor = '현장작업자' }) => {
       await supabase.from('activity_logs').insert([
@@ -47,12 +92,33 @@ export default function App() {
     [activeAircraft]
   );
 
+  // 현재 선택된 호기 전용 창 데이터만 조회
   const loadAircraftWorkspace = useCallback(async (aircraftNo) => {
     setLoading(true);
     setErrorMsg('');
     setSelectedCardId(null);
 
     try {
+      // DB에 등록된 다른 호기 번호들도 목록에 자동 반영
+      const { data: allAircraftRows } = await supabase
+        .from('job_cards')
+        .select('aircraft_no');
+
+      if (allAircraftRows && allAircraftRows.length > 0) {
+        const dbAircrafts = allAircraftRows.map((r) => r.aircraft_no);
+        setAircraftList((prev) => {
+          const merged = Array.from(
+            new Set([...DEFAULT_AIRCRAFTS, ...prev, ...dbAircrafts].filter(Boolean))
+          );
+          try {
+            localStorage.setItem(STORAGE_AIRCRAFT_KEY, JSON.stringify(merged));
+          } catch {
+            // 무시
+          }
+          return merged;
+        });
+      }
+
       const { data: cardRows, error: cardError } = await supabase
         .from('job_cards')
         .select('*')
@@ -109,6 +175,7 @@ export default function App() {
     loadAircraftWorkspace(activeAircraft);
   }, [activeAircraft, loadAircraftWorkspace]);
 
+  // 현재 호기 창에 S4 정기 -SM 마스터 카드 86건 일괄 등록
   const handleBulkSeedMasterCards = async () => {
     if (seeding) return;
     setSeeding(true);
@@ -350,6 +417,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
+      {/* 상단 호기 전용 창 전환 + 새 호기(3호기, 4호기...) 추가 헤더 */}
       <header className="sticky top-0 z-20 border-b border-slate-200 bg-white px-4 py-3 shadow-sm">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
           <div>
@@ -360,15 +428,15 @@ export default function App() {
             </h1>
           </div>
 
-          <div className="flex items-center gap-2">
-            {AIRCRAFT_WINDOWS.map((ac) => {
+          <div className="flex flex-wrap items-center gap-2">
+            {aircraftList.map((ac) => {
               const isActive = activeAircraft === ac;
               return (
                 <button
                   key={ac}
                   type="button"
                   onClick={() => setActiveAircraft(ac)}
-                  className={`rounded-lg px-4 py-2 text-sm font-bold transition ${
+                  className={`rounded-lg px-3.5 py-2 text-sm font-bold transition ${
                     isActive
                       ? 'bg-blue-600 text-white shadow'
                       : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
@@ -378,6 +446,23 @@ export default function App() {
                 </button>
               );
             })}
+
+            {/* 새 호기(예: 3호기, 4호기) 바로 추가하는 입력창 */}
+            <form onSubmit={handleAddAircraft} className="flex items-center gap-1.5 pl-1">
+              <input
+                type="text"
+                value={newAircraftName}
+                onChange={(e) => setNewAircraftName(e.target.value)}
+                placeholder="예: 3호기"
+                className="w-24 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+              />
+              <button
+                type="submit"
+                className="rounded-lg bg-slate-800 px-3 py-1.5 text-sm font-semibold text-white hover:bg-slate-900"
+              >
+                + 호기 추가
+              </button>
+            </form>
           </div>
         </div>
       </header>

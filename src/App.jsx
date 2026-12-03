@@ -16,6 +16,7 @@ const DELAY_TAG_OPTIONS = [
 ];
 const STORAGE_AIRCRAFT_KEY = 'p2f_sec44_aircraft_list_v1';
 const STORAGE_BACKUP_KEY = 'p2f_sec44_aircraft_backups_v1';
+const MAX_LOCAL_BACKUPS = 5;
 
 const EMPTY_CHILD_DRAFT = {
   card_no: '',
@@ -87,34 +88,31 @@ function getCardEndDate(c) {
   return c.close_date || c.hold_start || c.actual_start || '';
 }
 
+function readLocalJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
 export default function App() {
   const [aircraftList, setAircraftList] = useState(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_AIRCRAFT_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {
-      // 무시
-    }
-    return DEFAULT_AIRCRAFTS;
+    const parsed = readLocalJson(STORAGE_AIRCRAFT_KEY, DEFAULT_AIRCRAFTS);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_AIRCRAFTS;
   });
 
   const [backups, setBackups] = useState(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_BACKUP_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
-      }
-    } catch {
-      // 무시
-    }
-    return [];
+    const parsed = readLocalJson(STORAGE_BACKUP_KEY, []);
+    return Array.isArray(parsed) ? parsed : [];
   });
 
-  const [activeAircraft, setActiveAircraft] = useState(() => aircraftList[0] || '1호기');
+  const [activeAircraft, setActiveAircraft] = useState(() => {
+    const parsed = readLocalJson(STORAGE_AIRCRAFT_KEY, DEFAULT_AIRCRAFTS);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed[0] : '1호기';
+  });
   const [newAircraftName, setNewAircraftName] = useState('');
 
   const [cards, setCards] = useState([]);
@@ -234,13 +232,47 @@ export default function App() {
   }, []);
 
   const saveBackups = useCallback((nextBackups) => {
-    setBackups(nextBackups);
+    let candidates = nextBackups.slice(0, MAX_LOCAL_BACKUPS);
+    while (candidates.length > 0) {
+      try {
+        localStorage.setItem(STORAGE_BACKUP_KEY, JSON.stringify(candidates));
+        setBackups(candidates);
+        return true;
+      } catch {
+        candidates = candidates.slice(0, candidates.length - 1);
+      }
+    }
     try {
-      localStorage.setItem(STORAGE_BACKUP_KEY, JSON.stringify(nextBackups));
+      localStorage.removeItem(STORAGE_BACKUP_KEY);
     } catch {
       // 무시
     }
+    setBackups([]);
+    return false;
   }, []);
+
+  const writeLog = useCallback(
+    async ({ cardId = null, cardNo, actionType, detail, actor = '현장작업자' }) => {
+      const payload = {
+        aircraft_no: activeAircraft,
+        card_id: cardId,
+        card_no: cardNo,
+        action_type: actionType,
+        detail,
+        actor,
+      };
+      const { data, error } = await supabase
+        .from('activity_logs')
+        .insert([payload])
+        .select()
+        .single();
+
+      if (!error && data) {
+        setLogs((prev) => [data, ...prev].slice(0, 20));
+      }
+    },
+    [activeAircraft]
+  );
 
   const handleAddAircraft = (e) => {
     e.preventDefault();
@@ -312,8 +344,7 @@ export default function App() {
 
     try {
       const snapshot = await createAircraftBackupSnapshot(targetAircraft);
-      const nextBackups = [snapshot, ...backups].slice(0, 15);
-      saveBackups(nextBackups);
+      const savedLocally = saveBackups([snapshot, ...backups]);
 
       const { error: delCardsErr } = await supabase
         .from('job_cards')
@@ -336,7 +367,9 @@ export default function App() {
       }
 
       setNoticeMsg(
-        `'${targetAircraft}'가 삭제되었습니다. (카드 ${snapshot.card_count}건 백업 저장됨 — 아래 백업 내역에서 언제든 복원 가능)`
+        savedLocally
+          ? `'${targetAircraft}'가 삭제되었습니다. (카드 ${snapshot.card_count}건 백업 저장됨)`
+          : `'${targetAircraft}'가 삭제되었습니다. (브라우저 용량 한계로 로컬 보관함에는 저장되지 않았으니 필요 시 파일 저장을 활용하세요.)`
       );
     } catch (err) {
       setErrorMsg(err.message || `'${targetAircraft}' 삭제 중 오류가 발생했습니다.`);
@@ -344,95 +377,6 @@ export default function App() {
       setDeletingAircraft(false);
     }
   };
-
-  const handleRestoreBackup = async (backupItem) => {
-    if (!backupItem || restoringId) return;
-    const confirmed = window.confirm(
-      `'${backupItem.aircraft_no}' 백업 (${new Date(backupItem.saved_at).toLocaleString('ko-KR')}, 카드 ${backupItem.card_count}건)을 복원하시겠습니까?`
-    );
-    if (!confirmed) return;
-
-    setRestoringId(backupItem.id);
-    setErrorMsg('');
-    setNoticeMsg('');
-
-    try {
-      const restoredAircraft = backupItem.aircraft_no;
-      const savedCards = backupItem.data?.cards || [];
-      const savedItems = backupItem.data?.checklist_items || [];
-      const savedLogs = backupItem.data?.logs || [];
-
-      const updatedList = Array.from(new Set([...aircraftList, restoredAircraft]));
-      saveAircraftList(updatedList);
-
-      const parentCards = savedCards.filter((c) => !c.parent_id);
-      const childCards = savedCards.filter((c) => !!c.parent_id);
-
-      if (parentCards.length > 0) {
-        const { error: pErr } = await supabase
-          .from('job_cards')
-          .upsert(parentCards, { onConflict: 'aircraft_no,card_no' });
-        if (pErr) throw pErr;
-      }
-
-      if (childCards.length > 0) {
-        const { error: cErr } = await supabase
-          .from('job_cards')
-          .upsert(childCards, { onConflict: 'aircraft_no,card_no' });
-        if (cErr) throw cErr;
-      }
-
-      if (savedItems.length > 0) {
-        const { error: iErr } = await supabase
-          .from('card_checklist_items')
-          .upsert(savedItems, { onConflict: 'id' });
-        if (iErr) throw iErr;
-      }
-
-      if (savedLogs.length > 0) {
-        const logsWithoutId = savedLogs.map(({ id: _ignore, ...rest }) => rest);
-        const { error: lErr } = await supabase.from('activity_logs').insert(logsWithoutId);
-        if (lErr) throw lErr;
-      }
-
-      setActiveAircraft(restoredAircraft);
-      await loadAircraftWorkspace(restoredAircraft);
-      setNoticeMsg(`'${restoredAircraft}' 백업 데이터가 복원되었습니다.`);
-    } catch (err) {
-      setErrorMsg(err.message || '백업 복원 중 오류가 발생했습니다.');
-    } finally {
-      setRestoringId(null);
-    }
-  };
-
-  const handleDownloadBackupJson = (backupItem) => {
-    const blob = new Blob([JSON.stringify(backupItem, null, 2)], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const dateStr = new Date(backupItem.saved_at).toISOString().slice(0, 10);
-    a.href = url;
-    a.download = `backup_${backupItem.aircraft_no}_${dateStr}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const writeLog = useCallback(
-    async ({ cardId = null, cardNo, actionType, detail, actor = '현장작업자' }) => {
-      await supabase.from('activity_logs').insert([
-        {
-          aircraft_no: activeAircraft,
-          card_id: cardId,
-          card_no: cardNo,
-          action_type: actionType,
-          detail,
-          actor,
-        },
-      ]);
-    },
-    [activeAircraft]
-  );
 
   const loadAircraftWorkspace = useCallback(async (aircraftNo) => {
     setLoading(true);
@@ -505,6 +449,123 @@ export default function App() {
     }
   }, []);
 
+  const handleRestoreBackup = async (backupItem) => {
+    if (!backupItem || restoringId) return;
+    const confirmed = window.confirm(
+      `'${backupItem.aircraft_no}' 백업 (${new Date(backupItem.saved_at).toLocaleString('ko-KR')}, 카드 ${backupItem.card_count}건)을 복원하시겠습니까?`
+    );
+    if (!confirmed) return;
+
+    setRestoringId(backupItem.id);
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      const restoredAircraft = backupItem.aircraft_no;
+      const savedCards = backupItem.data?.cards || [];
+      const savedItems = backupItem.data?.checklist_items || [];
+      const savedLogs = backupItem.data?.logs || [];
+
+      const updatedList = Array.from(new Set([...aircraftList, restoredAircraft]));
+      saveAircraftList(updatedList);
+
+      const oldToNewCardId = new Map();
+      const parentCards = savedCards.filter((c) => !c.parent_id);
+      const childCards = savedCards.filter((c) => !!c.parent_id);
+
+      if (parentCards.length > 0) {
+        const parentPayload = parentCards.map(({ id: oldId, ...rest }) => ({
+          ...rest,
+          aircraft_no: restoredAircraft,
+          parent_id: null,
+          _oldId: oldId,
+        }));
+
+        const upsertParents = parentPayload.map(({ _oldId, ...row }) => row);
+        const { data: upsertedParents, error: pErr } = await supabase
+          .from('job_cards')
+          .upsert(upsertParents, { onConflict: 'aircraft_no,card_no' })
+          .select();
+        if (pErr) throw pErr;
+
+        for (const row of upsertedParents || []) {
+          const matchedOld = parentPayload.find((p) => p.card_no === row.card_no);
+          if (matchedOld?._oldId) {
+            oldToNewCardId.set(matchedOld._oldId, row.id);
+          }
+          oldToNewCardId.set(row.id, row.id);
+        }
+      }
+
+      if (childCards.length > 0) {
+        const childPayload = childCards.map(({ id: oldId, parent_id: oldParentId, ...rest }) => ({
+          ...rest,
+          aircraft_no: restoredAircraft,
+          parent_id: oldToNewCardId.get(oldParentId) || oldParentId,
+          _oldId: oldId,
+        }));
+
+        const upsertChildren = childPayload.map(({ _oldId, ...row }) => row);
+        const { data: upsertedChildren, error: cErr } = await supabase
+          .from('job_cards')
+          .upsert(upsertChildren, { onConflict: 'aircraft_no,card_no' })
+          .select();
+        if (cErr) throw cErr;
+
+        for (const row of upsertedChildren || []) {
+          const matchedOld = childPayload.find((c) => c.card_no === row.card_no);
+          if (matchedOld?._oldId) {
+            oldToNewCardId.set(matchedOld._oldId, row.id);
+          }
+          oldToNewCardId.set(row.id, row.id);
+        }
+      }
+
+      if (savedItems.length > 0) {
+        const remappedItems = savedItems.map((item) => ({
+          ...item,
+          card_id: oldToNewCardId.get(item.card_id) || item.card_id,
+        }));
+
+        const { error: iErr } = await supabase
+          .from('card_checklist_items')
+          .upsert(remappedItems, { onConflict: 'id' });
+        if (iErr) throw iErr;
+      }
+
+      if (savedLogs.length > 0) {
+        const logsWithoutId = savedLogs.map(({ id: _ignore, ...rest }) => ({
+          ...rest,
+          aircraft_no: restoredAircraft,
+          card_id: rest.card_id ? oldToNewCardId.get(rest.card_id) || rest.card_id : null,
+        }));
+        const { error: lErr } = await supabase.from('activity_logs').insert(logsWithoutId);
+        if (lErr) throw lErr;
+      }
+
+      setActiveAircraft(restoredAircraft);
+      await loadAircraftWorkspace(restoredAircraft);
+      setNoticeMsg(`'${restoredAircraft}' 백업 데이터가 복원되었습니다.`);
+    } catch (err) {
+      setErrorMsg(err.message || '백업 복원 중 오류가 발생했습니다.');
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
+  const handleDownloadBackupJson = (backupItem) => {
+    const blob = new Blob([JSON.stringify(backupItem, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const dateStr = new Date(backupItem.saved_at).toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `backup_${backupItem.aircraft_no}_${dateStr}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   useEffect(() => {
     setZoneFilter('전체');
     setStatusFilter('전체');
@@ -569,6 +630,10 @@ export default function App() {
       return;
     }
 
+    setCards((prev) =>
+      prev.map((c) => (c.id === selectedCard.id ? { ...c, ...payload } : c))
+    );
+
     await writeLog({
       cardId: selectedCard.id,
       cardNo: selectedCard.card_no,
@@ -578,7 +643,6 @@ export default function App() {
     });
 
     setNoticeMsg(`[${selectedCard.card_no}] 상세 정보 및 실제 작업일이 저장되었습니다.`);
-    await loadAircraftWorkspace(activeAircraft);
   };
 
   const handleBulkSeedMasterCards = async () => {
@@ -595,6 +659,13 @@ export default function App() {
         zone: 'Pressure Deck',
         sta: '',
         bl: '',
+        assignee: '',
+        delay_tag: '없음',
+        delay_sub: '해당없음',
+        next_ac_improve: false,
+        actual_start: null,
+        hold_start: null,
+        close_date: null,
         card_no: item.card_no,
         description: item.description,
         status: '대기',
@@ -645,6 +716,8 @@ export default function App() {
       return;
     }
 
+    setCards((prev) => prev.map((c) => (c.id === card.id ? { ...c, ...updates } : c)));
+
     await writeLog({
       cardId: card.id,
       cardNo: card.card_no,
@@ -654,7 +727,6 @@ export default function App() {
     });
 
     setNoticeMsg(`[${card.card_no}] 상태가 '${nextStatus}'로 변경되었습니다. (${today})`);
-    await loadAircraftWorkspace(activeAircraft);
   };
 
   const handleCreateInlineChildCard = async (e, parentCard) => {
@@ -692,6 +764,8 @@ export default function App() {
       return;
     }
 
+    setCards((prev) => [...prev, inserted]);
+
     await writeLog({
       cardId: inserted.id,
       cardNo: inserted.card_no,
@@ -702,10 +776,16 @@ export default function App() {
 
     setAddingChildParentId(null);
     setInlineChildForm(EMPTY_CHILD_DRAFT);
-    await loadAircraftWorkspace(activeAircraft);
     setExpandedParentIds((prev) => ({ ...prev, [parentCard.id]: true }));
     setSelectedCardId(inserted.id);
     setNoticeMsg(`[${parentCard.card_no}] 하위에 '${inserted.card_no}' 카드가 추가되었습니다.`);
+  };
+
+  const appendChecklistItemToState = (cardId, insertedItem) => {
+    setChecklists((prev) => ({
+      ...prev,
+      [cardId]: [...(prev[cardId] || []), insertedItem],
+    }));
   };
 
   const handleCreateInlineChecklistItem = async (e, targetCard) => {
@@ -718,18 +798,26 @@ export default function App() {
 
     setErrorMsg('');
     const currentItems = checklists[targetCard.id] || [];
-    const { error } = await supabase.from('card_checklist_items').insert([
-      {
-        card_id: targetCard.id,
-        title,
-        is_done: false,
-        sort_order: currentItems.length + 1,
-      },
-    ]);
+    const { data: inserted, error } = await supabase
+      .from('card_checklist_items')
+      .insert([
+        {
+          card_id: targetCard.id,
+          title,
+          is_done: false,
+          sort_order: currentItems.length + 1,
+        },
+      ])
+      .select()
+      .single();
 
     if (error) {
       setErrorMsg(error.message);
       return;
+    }
+
+    if (inserted) {
+      appendChecklistItemToState(targetCard.id, inserted);
     }
 
     await writeLog({
@@ -749,7 +837,6 @@ export default function App() {
     }
     setSelectedCardId(targetCard.id);
     setNoticeMsg(`[${targetCard.card_no}] 세부항목 '${title}'이 추가되었습니다.`);
-    await loadAircraftWorkspace(activeAircraft);
   };
 
   const handleAddChecklistItem = async (card) => {
@@ -757,18 +844,26 @@ export default function App() {
     if (!title) return;
 
     const currentItems = checklists[card.id] || [];
-    const { error } = await supabase.from('card_checklist_items').insert([
-      {
-        card_id: card.id,
-        title,
-        is_done: false,
-        sort_order: currentItems.length + 1,
-      },
-    ]);
+    const { data: inserted, error } = await supabase
+      .from('card_checklist_items')
+      .insert([
+        {
+          card_id: card.id,
+          title,
+          is_done: false,
+          sort_order: currentItems.length + 1,
+        },
+      ])
+      .select()
+      .single();
 
     if (error) {
       setErrorMsg(error.message);
       return;
+    }
+
+    if (inserted) {
+      appendChecklistItemToState(card.id, inserted);
     }
 
     await writeLog({
@@ -780,19 +875,20 @@ export default function App() {
     });
 
     setNewChecklistTitle('');
-    await loadAircraftWorkspace(activeAircraft);
   };
 
   const handleToggleChecklistItem = async (card, item) => {
     const nextDone = !item.is_done;
     const nowIso = new Date().toISOString();
+    const itemUpdates = {
+      is_done: nextDone,
+      completed_by: nextDone ? card.assignee || '현장작업자' : '',
+      completed_at: nextDone ? nowIso : null,
+    };
+
     const { error } = await supabase
       .from('card_checklist_items')
-      .update({
-        is_done: nextDone,
-        completed_by: nextDone ? card.assignee || '현장작업자' : '',
-        completed_at: nextDone ? nowIso : null,
-      })
+      .update(itemUpdates)
       .eq('id', item.id);
 
     if (error) {
@@ -801,11 +897,15 @@ export default function App() {
     }
 
     const currentItems = checklists[card.id] || [];
-    const nextDoneCount = currentItems.filter((i) =>
-      i.id === item.id ? nextDone : i.is_done
-    ).length;
-    const pct = getCardProgressPct(nextDoneCount, currentItems.length, card.status);
-    const stageText = getWorkStageLabel(nextDoneCount, currentItems.length, card.status);
+    const nextItems = currentItems.map((i) => (i.id === item.id ? { ...i, ...itemUpdates } : i));
+    setChecklists((prev) => ({
+      ...prev,
+      [card.id]: nextItems,
+    }));
+
+    const nextDoneCount = nextItems.filter((i) => i.is_done).length;
+    const pct = getCardProgressPct(nextDoneCount, nextItems.length, card.status);
+    const stageText = getWorkStageLabel(nextDoneCount, nextItems.length, card.status);
 
     await writeLog({
       cardId: card.id,
@@ -820,7 +920,6 @@ export default function App() {
         nextDone ? `체크일시: ${formatCheckedAt(nowIso)}` : '체크 해제됨'
       }`
     );
-    await loadAircraftWorkspace(activeAircraft);
   };
 
   const { mainCards, childrenByParent } = useMemo(() => {
@@ -857,7 +956,29 @@ export default function App() {
     });
   }, [mainCards, childrenByParent, zoneFilter, statusFilter, searchQuery]);
 
-  // 간트차트용 데이터 계산 (상위 카드별 하위카드 접기/펼치기 지원 + 날짜 표시)
+  const parentCardsWithChildren = useMemo(
+    () => filteredMainCards.filter((main) => (childrenByParent[main.id] || []).length > 0),
+    [filteredMainCards, childrenByParent]
+  );
+
+  const allChildrenExpanded = useMemo(() => {
+    if (parentCardsWithChildren.length === 0) return true;
+    return parentCardsWithChildren.every((main) => expandedParentIds[main.id] !== false);
+  }, [parentCardsWithChildren, expandedParentIds]);
+
+  const handleSetAllChildrenExpanded = useCallback(
+    (expand) => {
+      setExpandedParentIds((prev) => {
+        const next = { ...prev };
+        for (const main of parentCardsWithChildren) {
+          next[main.id] = expand;
+        }
+        return next;
+      });
+    },
+    [parentCardsWithChildren]
+  );
+
   const ganttData = useMemo(() => {
     const rows = [];
     for (const main of filteredMainCards) {
@@ -1091,7 +1212,6 @@ export default function App() {
           </div>
         </section>
 
-        {/* 간트차트 (하위카드 접기/펼치기 + 날짜 함께 표시) */}
         {showGantt && (
           <section className="rounded-xl bg-white p-4 shadow-sm">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1101,7 +1221,33 @@ export default function App() {
                 </h2>
                 <p className="text-xs text-slate-500">{ganttData.rangeLabel}</p>
               </div>
-              <div className="flex flex-wrap gap-3 text-[11px] text-slate-600">
+              <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
+                {parentCardsWithChildren.length > 0 && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleSetAllChildrenExpanded(true)}
+                      className={`rounded border px-2 py-1 text-[11px] font-semibold transition ${
+                        allChildrenExpanded
+                          ? 'border-blue-300 bg-blue-50 text-blue-700'
+                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      하위 일괄 펼치기
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSetAllChildrenExpanded(false)}
+                      className={`rounded border px-2 py-1 text-[11px] font-semibold transition ${
+                        !allChildrenExpanded
+                          ? 'border-blue-300 bg-blue-50 text-blue-700'
+                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      하위 일괄 접기
+                    </button>
+                  </div>
+                )}
                 <span className="flex items-center gap-1">
                   <span className="inline-block h-2.5 w-2.5 rounded-sm bg-blue-600" />
                   진행/작업 막대
@@ -1151,7 +1297,7 @@ export default function App() {
                           isChild ? 'ml-4 border-blue-100 bg-slate-50/90' : 'border-slate-100 bg-white'
                         } ${
                           selectedCardId === card.id
-                            ? 'ring-2 ring-blue-400 bg-blue-50/50'
+                            ? 'bg-blue-50/50 ring-2 ring-blue-400'
                             : 'hover:bg-slate-50'
                         }`}
                       >

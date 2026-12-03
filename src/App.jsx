@@ -389,7 +389,7 @@ function buildGanttModel(mainCards, childrenByParent, checklists, isExpanded) {
   };
 }
 
-function GanttPopoutWindow({ aircraftNo, cards, checklists, onSelectCard }) {
+function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
   const [expandedIds, setExpandedIds] = useState({});
   const [pickedId, setPickedId] = useState(null);
 
@@ -488,10 +488,7 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists, onSelectCard }) {
                 return (
                   <div
                     key={card.id}
-                    onClick={() => {
-                      setPickedId(card.id);
-                      onSelectCard?.(card.id);
-                    }}
+                    onClick={() => setPickedId(card.id)}
                     className={`grid cursor-pointer grid-cols-12 items-center gap-2 px-3 py-2 text-xs ${
                       pickedId === card.id ? 'bg-[#2a3342]' : 'hover:bg-[#262626]'
                     }`}
@@ -635,7 +632,6 @@ export default function App() {
   const [cards, setCards] = useState([]);
   const [checklists, setChecklists] = useState({});
 
-  // 상단 새 작업카드 추가 폼 상태
   const [showNewCardForm, setShowNewCardForm] = useState(false);
   const [newCardForm, setNewCardForm] = useState(EMPTY_NEW_CARD);
   const [creatingCard, setCreatingCard] = useState(false);
@@ -643,7 +639,7 @@ export default function App() {
   const [expandedParentIds, setExpandedParentIds] = useState({});
   const [expandedChildIds, setExpandedChildIds] = useState({});
 
-  // 카드 클릭 시 바로 아래에서 펼칠 상세정보/체크리스트 카드 ID
+  // 버튼을 직접 눌렀을 때만 열리는 상세정보 & 체크리스트 카드 ID
   const [openDetailCardId, setOpenDetailCardId] = useState(null);
 
   const [addingChildParentId, setAddingChildParentId] = useState(null);
@@ -711,8 +707,6 @@ export default function App() {
             cards,
             checklists,
           });
-        } else if (msg?.type === 'SELECT_CARD' && msg.cardId) {
-          setOpenDetailCardId(msg.cardId);
         }
       };
       channel.postMessage({
@@ -933,7 +927,6 @@ export default function App() {
     });
   }, [activeDetailCard]);
 
-  // 새 작업카드 직접 등록 (+ 카드 추가 폼)
   const handleCreateNewCard = async (e) => {
     e.preventDefault();
     if (creatingCard) return;
@@ -979,7 +972,6 @@ export default function App() {
       setCards((prev) => [...prev, inserted]);
       setNewCardForm(EMPTY_NEW_CARD);
       setShowNewCardForm(false);
-      setOpenDetailCardId(inserted.id);
 
       await writeLog({
         cardId: inserted.id,
@@ -1324,7 +1316,6 @@ export default function App() {
     setAddingChildParentId(null);
     setInlineChildForm(EMPTY_CHILD);
     setExpandedParentIds((prev) => ({ ...prev, [parentCard.id]: true }));
-    setOpenDetailCardId(inserted.id);
     setNoticeMsg(`[${parentCard.card_no}] 하위에 '${inserted.card_no}' 카드가 추가되었습니다.`);
   };
 
@@ -1382,7 +1373,6 @@ export default function App() {
     } else {
       setExpandedParentIds((prev) => ({ ...prev, [targetCard.id]: true }));
     }
-    setOpenDetailCardId(targetCard.id);
     setNoticeMsg(`[${targetCard.card_no}] 세부항목 '${title}'이 추가되었습니다.`);
   };
 
@@ -1468,7 +1458,6 @@ export default function App() {
     );
   };
 
-  // 카드 바로 아래에 펼쳐지는 체크리스트 & 상세정보 블록 렌더러
   const renderInlineDetailPanel = (targetCard) => {
     const items = checklists[targetCard.id] || [];
     const doneCount = items.filter((i) => i.is_done).length;
@@ -1756,13 +1745,6 @@ export default function App() {
         aircraftNo={activeAircraft}
         cards={cards}
         checklists={checklists}
-        onSelectCard={(cardId) => {
-          if (typeof BroadcastChannel !== 'undefined') {
-            const ch = new BroadcastChannel(GANTT_CHANNEL_NAME);
-            ch.postMessage({ type: 'SELECT_CARD', cardId });
-            ch.close();
-          }
-        }}
       />
     );
   }
@@ -2022,15 +2004,12 @@ export default function App() {
             </div>
           </div>
 
-          {/* + 카드 추가 폼 */}
           {showNewCardForm && (
             <form
               onSubmit={handleCreateNewCard}
               className="space-y-2.5 rounded-xl border border-blue-200 bg-blue-50/60 p-3.5 text-xs"
             >
-              <div className="font-bold text-blue-900">
-                {activeAircraft} 새 작업카드 등록
-              </div>
+              <div className="font-bold text-blue-900">{activeAircraft} 새 작업카드 등록</div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                 <input
                   type="text"
@@ -2155,11 +2134,7 @@ export default function App() {
               const isAddingMainItemHere = addingItemCardId === main.id;
 
               const mainOwnDone = ownChecklist.filter((i) => i.is_done).length;
-              const mainOwnPct = calcProgressPct(
-                mainOwnDone,
-                ownChecklist.length,
-                main.status
-              );
+              const mainOwnPct = calcProgressPct(mainOwnDone, ownChecklist.length, main.status);
 
               const allGroupCards = [main, ...kids];
               const allGroupItems = allGroupCards.flatMap((c) => checklists[c.id] || []);
@@ -2188,39 +2163,28 @@ export default function App() {
                         </button>
                       )}
                       <div className="min-w-[220px] flex-1">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleDetailDrawer(main.id)}
-                          className="w-full text-left"
-                        >
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-bold text-slate-900">
-                              {main.card_no}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-bold text-slate-900">{main.card_no}</span>
+                          <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-bold text-blue-800">
+                            공정률 {groupPct}%
+                          </span>
+                          {kids.length > 0 && (
+                            <span className="text-[11px] text-slate-500">
+                              (직접 {mainOwnPct}%)
                             </span>
-                            <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-bold text-blue-800">
-                              공정률 {groupPct}%
-                            </span>
-                            {kids.length > 0 && (
-                              <span className="text-[11px] text-slate-500">
-                                (직접 {mainOwnPct}%)
-                              </span>
-                            )}
-                            <span className="text-[11px] font-semibold text-blue-600">
-                              {isDetailOpenHere ? '상세 닫기 ▲' : '상세·체크 열기 ▼'}
-                            </span>
-                          </div>
-                          <div className="text-xs text-slate-600">{main.description}</div>
-                          <div className="mt-1 flex flex-wrap gap-2 text-[11px] font-medium text-blue-700">
-                            <span>공정: {groupStage}</span>
-                            {mainStatusDates && (
-                              <span className="text-slate-600">· {mainStatusDates}</span>
-                            )}
-                            {main.assignee && <span>· 담당: {main.assignee}</span>}
-                            {main.delay_tag && main.delay_tag !== '없음' && (
-                              <span className="text-amber-700">· 지연: {main.delay_tag}</span>
-                            )}
-                          </div>
-                        </button>
+                          )}
+                        </div>
+                        <div className="text-xs text-slate-600">{main.description}</div>
+                        <div className="mt-1 flex flex-wrap gap-2 text-[11px] font-medium text-blue-700">
+                          <span>공정: {groupStage}</span>
+                          {mainStatusDates && (
+                            <span className="text-slate-600">· {mainStatusDates}</span>
+                          )}
+                          {main.assignee && <span>· 담당: {main.assignee}</span>}
+                          {main.delay_tag && main.delay_tag !== '없음' && (
+                            <span className="text-amber-700">· 지연: {main.delay_tag}</span>
+                          )}
+                        </div>
 
                         <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
                           <div
@@ -2232,6 +2196,18 @@ export default function App() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleDetailDrawer(main.id)}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                          isDetailOpenHere
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                        }`}
+                      >
+                        {isDetailOpenHere ? '상세 닫기 ▲' : '상세·체크 열기 ▼'}
+                      </button>
+
                       <button
                         type="button"
                         onClick={() => handleToggleInlineChildForm(main)}
@@ -2270,7 +2246,6 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* 클릭한 메인 카드 바로 아래에서 펼쳐지는 체크리스트 & 상세정보 */}
                   {isDetailOpenHere && renderInlineDetailPanel(main)}
 
                   {isAddingChildHere && (
@@ -2460,10 +2435,7 @@ export default function App() {
                                     {childExpanded ? '▼' : '▶'} {items.length}
                                   </button>
                                 )}
-                                <div
-                                  onClick={() => handleToggleDetailDrawer(child.id)}
-                                  className="cursor-pointer"
-                                >
+                                <div>
                                   <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-800">
                                     <span>{child.card_no}</span>
                                     <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-800">
@@ -2474,9 +2446,6 @@ export default function App() {
                                         ({doneCount}/{items.length})
                                       </span>
                                     )}
-                                    <span className="text-[10px] font-semibold text-blue-600">
-                                      {isChildDetailOpen ? '상세 닫기 ▲' : '상세 열기 ▼'}
-                                    </span>
                                   </div>
                                   <div className="text-slate-500">{child.description}</div>
                                   <div className="mt-0.5 flex flex-wrap gap-2 text-[11px] font-medium text-emerald-700">
@@ -2491,6 +2460,18 @@ export default function App() {
                               </div>
 
                               <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleDetailDrawer(child.id)}
+                                  className={`rounded px-2 py-1 text-[11px] font-semibold transition ${
+                                    isChildDetailOpen
+                                      ? 'bg-blue-600 text-white'
+                                      : 'bg-white text-slate-700 ring-1 ring-slate-300 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  {isChildDetailOpen ? '상세 닫기 ▲' : '상세 열기 ▼'}
+                                </button>
+
                                 <button
                                   type="button"
                                   onClick={() => handleToggleInlineItemForm(child)}
@@ -2525,7 +2506,6 @@ export default function App() {
                               />
                             </div>
 
-                            {/* 클릭한 하위 카드 바로 아래에서 펼쳐지는 체크리스트 & 상세정보 */}
                             {isChildDetailOpen && renderInlineDetailPanel(child)}
 
                             {isAddingChildItemHere && (

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase } from './lib/supabase';
-import { MASTER_S4_SM_CARDS } from './data/masterS4Cards';
 
 const DEFAULT_AIRCRAFTS = ['1호기', '2호기'];
 const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'QA대기', 'Closed'];
@@ -135,6 +134,20 @@ function saveJson(key, value) {
   }
 }
 
+function splitBulkLine(line) {
+  if (line.includes('\t')) {
+    return line.split('\t').map((v) => v.trim());
+  }
+  if (line.includes('|')) {
+    return line.split('|').map((v) => v.trim());
+  }
+  const matches = line.match(/(".*?"|[^",\s]+)(?=\s*,|\s*$)/g);
+  if (matches && matches.length > 1) {
+    return matches.map((v) => v.replace(/^"|"$/g, '').trim());
+  }
+  return line.split(',').map((v) => v.replace(/^"|"$/g, '').trim());
+}
+
 function addStatusHistory(card, nextStatus, info = {}) {
   const date = info.date || todayStr();
   const list = Array.isArray(card.status_history) ? [...card.status_history] : [];
@@ -142,9 +155,8 @@ function addStatusHistory(card, nextStatus, info = {}) {
   if (list.length > 0) {
     const lastIdx = list.length - 1;
     const last = list[lastIdx];
-    if (!last.end || last.end > date) {
-      list[lastIdx] = { ...last, end: date };
-    }
+    const effectiveEnd = !last.end || last.end < date ? date : last.end;
+    list[lastIdx] = { ...last, end: effectiveEnd };
   } else if (card.actual_start && card.actual_start < date) {
     list.push({
       status: '진행중',
@@ -332,7 +344,7 @@ function buildGanttModel(mainCards, childrenByParent, checklists, isExpanded) {
   const maxTs = Math.max(...allTs);
   const totalSpan = Math.max(dayMs, maxTs - minTs + dayMs);
 
-  const dayCount = Math.min(31, Math.max(7, Math.round((maxTs - minTs) / dayMs) + 1));
+  const dayCount = Math.min(62, Math.max(7, Math.round((maxTs - minTs) / dayMs) + 1));
   const dayHeaders = Array.from({ length: dayCount }, (_, idx) => {
     const d = new Date(minTs + idx * dayMs);
     return {
@@ -459,9 +471,9 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
             <div className="grid grid-cols-12 border-b border-[#2f2f2f] bg-[#252525] px-3 py-2 text-[11px] font-semibold text-neutral-400">
               <div className="col-span-4">작업카드</div>
               <div className="col-span-2">날짜</div>
-              <div className="col-span-6 flex justify-between gap-1">
-                {gantt.dayHeaders.slice(0, 16).map((h) => (
-                  <span key={h.key} className="w-6 text-center" title={h.md}>
+              <div className="col-span-6 flex justify-between gap-1 overflow-x-auto">
+                {gantt.dayHeaders.map((h) => (
+                  <span key={h.key} className="w-5 shrink-0 text-center" title={h.md}>
                     {h.dayNum}
                   </span>
                 ))}
@@ -639,7 +651,6 @@ export default function App() {
   const [expandedParentIds, setExpandedParentIds] = useState({});
   const [expandedChildIds, setExpandedChildIds] = useState({});
 
-  // 버튼을 직접 눌렀을 때만 열리는 상세정보 & 체크리스트 카드 ID
   const [openDetailCardId, setOpenDetailCardId] = useState(null);
 
   const [addingChildParentId, setAddingChildParentId] = useState(null);
@@ -652,9 +663,9 @@ export default function App() {
   const [statusFilter, setStatusFilter] = useState('전체');
   const [searchQuery, setSearchQuery] = useState('');
 
-  const [showSeedModal, setShowSeedModal] = useState(false);
-  const [pendingSeedCards, setPendingSeedCards] = useState([]);
-  const [seeding, setSeeding] = useState(false);
+  const [showQuickBulkModal, setShowQuickBulkModal] = useState(false);
+  const [quickBulkText, setQuickBulkText] = useState('');
+  const [quickBulkSubmitting, setQuickBulkSubmitting] = useState(false);
 
   const [reasonModal, setReasonModal] = useState({
     open: false,
@@ -755,7 +766,7 @@ export default function App() {
 
   const writeLog = useCallback(
     async ({ cardId = null, cardNo, actionType, detail, actor = '현장작업자' }) => {
-      await supabase.from('activity_logs').insert([
+      const { error } = await supabase.from('activity_logs').insert([
         {
           aircraft_no: activeAircraft,
           card_id: cardId,
@@ -765,6 +776,9 @@ export default function App() {
           actor,
         },
       ]);
+      if (error) {
+        console.warn('activity_logs 기록 실패:', error.message);
+      }
     },
     [activeAircraft]
   );
@@ -817,7 +831,12 @@ export default function App() {
       saveJson(STORAGE_BACKUP_KEY, nextBackups);
 
       await supabase.from('job_cards').delete().eq('aircraft_no', target);
-      await supabase.from('activity_logs').delete().eq('aircraft_no', target);
+
+      try {
+        await supabase.from('activity_logs').delete().eq('aircraft_no', target);
+      } catch {
+        // 로그 테이블 스키마 차이로 인한 삭제 중단은 무시
+      }
 
       const remaining = aircraftList.filter((ac) => ac !== target);
       const finalList = remaining.length > 0 ? remaining : DEFAULT_AIRCRAFTS;
@@ -829,6 +848,7 @@ export default function App() {
       }
       setNoticeMsg(`'${target}' 작업창이 삭제되었습니다.`);
     } catch (err) {
+      console.error('작업창 삭제 오류:', err);
       setErrorMsg(err.message || '삭제 중 오류가 발생했습니다.');
     } finally {
       setDeletingAircraft(false);
@@ -886,6 +906,7 @@ export default function App() {
         setChecklists({});
       }
     } catch (err) {
+      console.error('워크스페이스 로드 오류:', err);
       setErrorMsg(err.message || '데이터를 불러오는 중 오류가 발생했습니다.');
     } finally {
       setLoading(false);
@@ -900,8 +921,6 @@ export default function App() {
     setShowNewCardForm(false);
     setAddingChildParentId(null);
     setAddingItemCardId(null);
-    setPendingSeedCards([]);
-    setShowSeedModal(false);
     loadAircraftWorkspace(activeAircraft);
   }, [activeAircraft, loadAircraftWorkspace]);
 
@@ -983,6 +1002,7 @@ export default function App() {
 
       setNoticeMsg(`[${inserted.card_no}] 새 작업카드가 ${activeAircraft}에 등록되었습니다.`);
     } catch (err) {
+      console.error('새 작업카드 등록 오류:', err);
       setErrorMsg(err.message || '새 작업카드 등록 중 오류가 발생했습니다.');
     } finally {
       setCreatingCard(false);
@@ -1034,86 +1054,264 @@ export default function App() {
     setNoticeMsg(`[${targetCard.card_no}] 상세 정보 및 작업일이 저장되었습니다.`);
   };
 
-  const handleRequestBulkSeed = () => {
-    if (seeding) return;
-    setErrorMsg('');
-    setNoticeMsg('');
+  const handleQuickBulkSubmit = async (e) => {
+    e.preventDefault();
+    if (quickBulkSubmitting) return;
 
-    const existingCardNos = new Set(
-      cards.map((c) => String(c.card_no || '').trim()).filter(Boolean)
-    );
+    const lines = quickBulkText
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter((l) => l.trim().length > 0);
 
-    const missingMasterCards = MASTER_S4_SM_CARDS.filter(
-      (item) => !existingCardNos.has(String(item.card_no || '').trim())
-    );
-
-    setPendingSeedCards(missingMasterCards);
-    setShowSeedModal(true);
-  };
-
-  const handleConfirmBulkSeed = async () => {
-    if (seeding) return;
-    if (pendingSeedCards.length === 0) {
-      setShowSeedModal(false);
+    if (lines.length === 0) {
+      setErrorMsg('일괄 등록할 내용을 붙여넣어 주세요.');
       return;
     }
 
-    setSeeding(true);
+    const rows =
+      lines[0].includes('카드번호') || lines[0].toLowerCase().includes('card_no')
+        ? lines.slice(1)
+        : lines;
+
+    if (rows.length === 0) {
+      setErrorMsg('입력된 데이터 행이 없습니다.');
+      return;
+    }
+
+    if (
+      !window.confirm(
+        `[${activeAircraft}] 총 ${rows.length}개 행을 일괄 등록/업데이트하시겠습니까?`
+      )
+    ) {
+      return;
+    }
+
+    setQuickBulkSubmitting(true);
     setErrorMsg('');
     setNoticeMsg('');
 
     try {
-      const baseIndex = cards.length;
-      const payload = pendingSeedCards.map((item, idx) => ({
-        aircraft_no: activeAircraft,
-        parent_id: null,
-        wbs: String(baseIndex + idx + 1),
-        zone: 'Pressure Deck',
-        sta: '',
-        bl: '',
-        assignee: '',
-        delay_tag: '없음',
-        delay_sub: '해당없음',
-        next_ac_improve: false,
-        actual_start: null,
-        hold_start: null,
-        close_date: null,
-        card_no: item.card_no,
-        description: item.description,
-        status: '대기',
-        note: item.area ? `Area: ${item.area}` : '',
-        status_history: [],
-        sort_order: item.sort_order ?? baseIndex + idx + 1,
-      }));
+      const cardMap = new Map();
+      for (const c of cards) {
+        cardMap.set(String(c.card_no || '').trim().toUpperCase(), c);
+      }
 
-      const { data: insertedRows, error } = await supabase
-        .from('job_cards')
-        .upsert(payload, {
-          onConflict: 'aircraft_no,card_no',
-          ignoreDuplicates: true,
-        })
-        .select();
+      const parsedRows = rows.map((line) => {
+        const cols = splitBulkLine(line);
+        const card_no = (cols[0] || '').trim();
+        const card_type = (cols[1] || '마스터').trim();
+        const parent_card_no = (cols[2] || '').trim();
+        const zoneRaw = (cols[3] || 'Center Tank').trim();
+        const zone = CARD_ZONE_OPTIONS.includes(zoneRaw) ? zoneRaw : 'Center Tank';
+        const sta = (cols[4] || '').trim();
+        const bl = (cols[5] || '').trim();
+        const opr = (cols[6] || '').trim();
+        const step_text = cols.slice(7).join(' | ').trim();
 
-      if (error) throw error;
-
-      const addedCards = insertedRows && insertedRows.length > 0 ? insertedRows : payload;
-      setCards((prev) => [...prev, ...addedCards]);
-      setPendingSeedCards([]);
-      setShowSeedModal(false);
-
-      await writeLog({
-        cardNo: 'MASTER-S4-SM',
-        actionType: 'STATUS',
-        detail: `${activeAircraft} 누락 S4 마스터 카드 ${addedCards.length}건 추가`,
+        return { card_no, card_type, parent_card_no, zone, sta, bl, opr, step_text };
       });
 
+      let orderSeq = cards.length;
+      let createdCardsCount = 0;
+      let updatedCardsCount = 0;
+
+      // 1단계: 마스터 / 별도 카드 생성 또는 누락 메타 업데이트
+      for (const r of parsedRows) {
+        if (!r.card_no || r.card_type === '하위') continue;
+        const key = r.card_no.toUpperCase();
+        const existing = cardMap.get(key);
+
+        if (!existing) {
+          orderSeq += 1;
+          const { data: created, error } = await supabase
+            .from('job_cards')
+            .insert([
+              {
+                aircraft_no: activeAircraft,
+                parent_id: null,
+                wbs: String(orderSeq),
+                zone: r.zone,
+                sta: r.sta,
+                bl: r.bl,
+                assignee: '',
+                card_no: r.card_no,
+                description:
+                  r.card_type === '별도'
+                    ? `${r.card_no} (별도 작업카드)`
+                    : `${r.card_no} 작업카드`,
+                status: '대기',
+                delay_tag: '없음',
+                delay_sub: '해당없음',
+                next_ac_improve: false,
+                status_history: [],
+                sort_order: orderSeq,
+              },
+            ])
+            .select()
+            .single();
+
+          if (error) throw error;
+          cardMap.set(key, created);
+          createdCardsCount += 1;
+        } else {
+          const patch = {};
+          if (!existing.sta && r.sta) patch.sta = r.sta;
+          if (!existing.bl && r.bl) patch.bl = r.bl;
+          if (!existing.zone && r.zone) patch.zone = r.zone;
+
+          if (Object.keys(patch).length > 0) {
+            const { data: updated, error: updErr } = await supabase
+              .from('job_cards')
+              .update({ ...patch, updated_at: new Date().toISOString() })
+              .eq('id', existing.id)
+              .eq('aircraft_no', activeAircraft)
+              .select()
+              .single();
+            if (updErr) throw updErr;
+            cardMap.set(key, updated);
+            updatedCardsCount += 1;
+          }
+        }
+      }
+
+      // 2단계: 하위 카드 생성 또는 상위 연결/메타 업데이트
+      for (const r of parsedRows) {
+        if (!r.card_no || r.card_type !== '하위') continue;
+        const key = r.card_no.toUpperCase();
+        const parentCard = r.parent_card_no
+          ? cardMap.get(r.parent_card_no.toUpperCase())
+          : null;
+        const existingChild = cardMap.get(key);
+
+        if (!existingChild) {
+          const siblingCount = Array.from(cardMap.values()).filter(
+            (c) => c.parent_id === parentCard?.id
+          ).length;
+
+          const { data: createdChild, error } = await supabase
+            .from('job_cards')
+            .insert([
+              {
+                aircraft_no: activeAircraft,
+                parent_id: parentCard ? parentCard.id : null,
+                wbs: parentCard?.wbs ? `${parentCard.wbs}.${siblingCount + 1}` : null,
+                zone: r.zone || parentCard?.zone || 'Center Tank',
+                sta: r.sta || parentCard?.sta || '',
+                bl: r.bl || parentCard?.bl || '',
+                assignee: '',
+                card_no: r.card_no,
+                description: `${r.card_no} 하위 작업카드`,
+                status: '대기',
+                sort_order: siblingCount + 1,
+              },
+            ])
+            .select()
+            .single();
+
+          if (error) throw error;
+          cardMap.set(key, createdChild);
+          createdCardsCount += 1;
+        } else {
+          const patch = {};
+          if (!existingChild.parent_id && parentCard) patch.parent_id = parentCard.id;
+          if (!existingChild.sta && r.sta) patch.sta = r.sta;
+          if (!existingChild.bl && r.bl) patch.bl = r.bl;
+
+          if (Object.keys(patch).length > 0) {
+            const { data: updatedChild, error: updErr } = await supabase
+              .from('job_cards')
+              .update({ ...patch, updated_at: new Date().toISOString() })
+              .eq('id', existingChild.id)
+              .eq('aircraft_no', activeAircraft)
+              .select()
+              .single();
+            if (updErr) throw updErr;
+            cardMap.set(key, updatedChild);
+            updatedCardsCount += 1;
+          }
+        }
+      }
+
+      // 3단계: 세부 체크리스트 항목 추가 (기존 동일 제목은 중복 방지)
+      const targetCardIds = Array.from(
+        new Set(
+          parsedRows
+            .filter((r) => r.card_no && r.step_text)
+            .map((r) => cardMap.get(r.card_no.toUpperCase())?.id)
+            .filter(Boolean)
+        )
+      );
+
+      const dbCountByCardId = {};
+      const existingTitlesByCardId = {};
+
+      if (targetCardIds.length > 0) {
+        const { data: existingItems, error: existErr } = await supabase
+          .from('card_checklist_items')
+          .select('card_id, title')
+          .in('card_id', targetCardIds);
+        if (existErr) throw existErr;
+
+        for (const row of existingItems || []) {
+          dbCountByCardId[row.card_id] = (dbCountByCardId[row.card_id] || 0) + 1;
+          if (!existingTitlesByCardId[row.card_id]) {
+            existingTitlesByCardId[row.card_id] = new Set();
+          }
+          existingTitlesByCardId[row.card_id].add(String(row.title || '').trim());
+        }
+      }
+
+      const checklistPayloads = [];
+      const orderByCard = {};
+
+      for (const r of parsedRows) {
+        if (!r.card_no || !r.step_text) continue;
+        const targetCard = cardMap.get(r.card_no.toUpperCase());
+        if (!targetCard) continue;
+
+        const formattedTitle = r.opr ? `[Opr. ${r.opr}] ${r.step_text}` : r.step_text;
+        const titleSet = existingTitlesByCardId[targetCard.id] || new Set();
+        if (titleSet.has(formattedTitle)) continue;
+
+        titleSet.add(formattedTitle);
+        existingTitlesByCardId[targetCard.id] = titleSet;
+
+        const baseLen = dbCountByCardId[targetCard.id] || 0;
+        orderByCard[targetCard.id] = (orderByCard[targetCard.id] || baseLen) + 1;
+
+        checklistPayloads.push({
+          card_id: targetCard.id,
+          title: formattedTitle,
+          is_done: false,
+          sort_order: orderByCard[targetCard.id],
+        });
+      }
+
+      if (checklistPayloads.length > 0) {
+        const { error: itemErr } = await supabase
+          .from('card_checklist_items')
+          .insert(checklistPayloads);
+        if (itemErr) throw itemErr;
+      }
+
+      await writeLog({
+        cardNo: 'BULK-QUICK',
+        actionType: 'STATUS',
+        detail: `${activeAircraft} 일괄등록 (카드+${createdCardsCount}, 갱신 ${updatedCardsCount}, 공정+${checklistPayloads.length})`,
+      });
+
+      setQuickBulkText('');
+      setShowQuickBulkModal(false);
+      await loadAircraftWorkspace(activeAircraft);
+
       setNoticeMsg(
-        `${activeAircraft} 창에 신규 S4 마스터 카드 ${addedCards.length}건이 추가되었습니다.`
+        `[${activeAircraft}] 반영 완료: 카드 ${createdCardsCount}개 생성, ${updatedCardsCount}개 보완, 공정 ${checklistPayloads.length}건 추가`
       );
     } catch (err) {
-      setErrorMsg(err.message || '마스터 카드 일괄 등록 중 오류가 발생했습니다.');
+      console.error('일괄등록 오류 상세:', err);
+      setErrorMsg(err.message || '일괄등록 중 오류가 발생했습니다.');
     } finally {
-      setSeeding(false);
+      setQuickBulkSubmitting(false);
     }
   };
 
@@ -1474,7 +1672,10 @@ export default function App() {
           </div>
           <button
             type="button"
-            onClick={() => setOpenDetailCardId(null)}
+            onClick={() => {
+              setNewChecklistTitle('');
+              setOpenDetailCardId(null);
+            }}
             className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
           >
             접기 ▲
@@ -1753,62 +1954,57 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
-      {/* 일괄 등록 경고 & 동의 모달 */}
-      {showSeedModal && (
+      {/* 카드 & 공정 일괄등록 모달 */}
+      {showQuickBulkModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
-          <div className="w-full max-w-md rounded-2xl border-2 border-amber-400 bg-white p-5 shadow-2xl">
-            <div className="flex items-center gap-2">
-              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-red-100 text-sm font-extrabold text-red-700">
-                !
-              </span>
+          <form
+            onSubmit={handleQuickBulkSubmit}
+            className="w-full max-w-2xl space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-slate-900">
-                [경고] {activeAircraft} S4 마스터 카드 일괄 등록
+                [{activeAircraft}] 카드 & 공정 일괄등록
               </h3>
-            </div>
-
-            <div className="mt-3 space-y-2 rounded-xl bg-amber-50 p-3.5 text-xs leading-relaxed text-amber-950">
-              <p>
-                현재 대상 호기는 <strong>[{activeAircraft}]</strong> 입니다.
-              </p>
-              {pendingSeedCards.length > 0 ? (
-                <p>
-                  <strong>누락된 S4 마스터 카드 {pendingSeedCards.length}건</strong>을{' '}
-                  <strong>{activeAircraft}</strong>에 일괄 추가합니다.
-                </p>
-              ) : (
-                <p>
-                  <strong>{activeAircraft}</strong>에는 이미 모든 S4 마스터 카드가 등록되어 있어 추가할 항목이 없습니다.
-                </p>
-              )}
-              <p className="font-bold text-red-700">
-                ※ 실수로 누르셨다면 [취소]를 선택하세요. (기존 카드 데이터는 덮어쓰지 않고 유지됩니다.)
-              </p>
-            </div>
-
-            <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
-                disabled={seeding}
-                onClick={() => {
-                  setShowSeedModal(false);
-                  setPendingSeedCards([]);
-                }}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                onClick={() => setShowQuickBulkModal(false)}
+                className="rounded border border-slate-300 px-2 py-1 text-slate-600 hover:bg-slate-100"
+              >
+                닫기
+              </button>
+            </div>
+
+            <p className="text-slate-500">
+              열 순서:{' '}
+              <code>카드번호 | 구분(마스터/하위/별도) | 상위카드 | Zone | STA | BL | Opr | 공정내용</code>
+            </p>
+
+            <textarea
+              rows={10}
+              value={quickBulkText}
+              onChange={(e) => setQuickBulkText(e.target.value)}
+              placeholder="엑셀이나 탭/파이프(|) 구분 데이터를 그대로 붙여넣으세요."
+              className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs focus:border-indigo-500 focus:outline-none"
+            />
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={quickBulkSubmitting}
+                onClick={() => setShowQuickBulkModal(false)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 font-bold text-slate-700 hover:bg-slate-100"
               >
                 취소
               </button>
-              {pendingSeedCards.length > 0 && (
-                <button
-                  type="button"
-                  disabled={seeding}
-                  onClick={handleConfirmBulkSeed}
-                  className="rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50"
-                >
-                  {seeding ? '등록 중...' : '동의함 (일괄 등록 실행)'}
-                </button>
-              )}
+              <button
+                type="submit"
+                disabled={quickBulkSubmitting}
+                className="rounded-lg bg-indigo-600 px-4 py-2 font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {quickBulkSubmitting ? '등록 중...' : '일괄 등록 실행'}
+              </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 
@@ -1972,7 +2168,7 @@ export default function App() {
             <div>
               <div className="text-sm font-bold">{activeAircraft} 작업카드 관리</div>
               <div className="text-xs text-slate-500">
-                새 카드를 직접 추가하거나 <strong>{activeAircraft}</strong> 누락 S4 마스터 카드를 등록할 수 있습니다.
+                새 카드를 직접 추가하거나 <strong>일괄등록</strong>으로 카드와 공정을 한 번에 등록할 수 있습니다.
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1995,11 +2191,13 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={handleRequestBulkSeed}
-                disabled={seeding}
-                className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                onClick={() => {
+                  setErrorMsg('');
+                  setShowQuickBulkModal(true);
+                }}
+                className="rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
               >
-                {seeding ? `${activeAircraft} 등록 중...` : `${activeAircraft} S4 마스터 카드 일괄 등록`}
+                일괄등록
               </button>
             </div>
           </div>
@@ -2121,7 +2319,7 @@ export default function App() {
           ) : filteredMainCards.length === 0 ? (
             <div className="rounded-xl bg-white p-8 text-center text-sm text-slate-500">
               {activeAircraft} 창에 표시할 카드가 없습니다. 위 <strong>+ 카드 추가</strong> 또는{' '}
-              <strong>일괄 등록</strong> 버튼을 눌러보세요.
+              <strong>일괄등록</strong> 버튼을 눌러보세요.
             </div>
           ) : (
             filteredMainCards.map((main) => {

@@ -89,6 +89,24 @@ function calcProgressPct(doneCount, totalCount, status) {
   return 0;
 }
 
+function hasNdtKeyword(text = '') {
+  const upper = String(text).toUpperCase();
+  return /\b(PT|HFEC|NDT)\b/.test(upper);
+}
+
+function hasCardNdt(card, checklistsMap, childCards = []) {
+  if (!card) return false;
+  if (hasNdtKeyword(card.description)) return true;
+  const ownItems = checklistsMap?.[card.id] || [];
+  if (ownItems.some((it) => hasNdtKeyword(it.title) || hasNdtKeyword(it.caution))) {
+    return true;
+  }
+  if (childCards.length > 0) {
+    return childCards.some((kid) => hasCardNdt(kid, checklistsMap));
+  }
+  return false;
+}
+
 function getWorkStageLabel(doneCount, totalCount, status) {
   const pct = calcProgressPct(doneCount, totalCount, status);
   if (status === 'Closed' && totalCount === 0) return '완료(Closed · 100%)';
@@ -668,6 +686,7 @@ export default function App() {
 
   const [addingItemCardId, setAddingItemCardId] = useState(null);
   const [inlineItemTitle, setInlineItemTitle] = useState('');
+  const [inlineItemCaution, setInlineItemCaution] = useState('');
 
   const [zoneFilter, setZoneFilter] = useState('전체');
   const [statusFilter, setStatusFilter] = useState('전체');
@@ -959,7 +978,6 @@ export default function App() {
     setNoticeMsg('');
 
     try {
-      // 1) 선택된 카드 삭제 + 복구용 스냅샷 저장
       if (deleteModal.kind === 'multi_card' && Array.isArray(deleteModal.selectedCards)) {
         const chosenCards = deleteModal.selectedCards;
         if (chosenCards.length === 0) return;
@@ -1067,7 +1085,6 @@ export default function App() {
         return;
       }
 
-      // 2) 세부항목 1개 삭제 + 복구용 스냅샷 저장
       if (deleteModal.kind === 'checklist' && deleteModal.card && deleteModal.item) {
         const targetCard = deleteModal.card;
         const targetItem = deleteModal.item;
@@ -1122,7 +1139,6 @@ export default function App() {
     setNoticeMsg('');
 
     try {
-      // 1) 선택 삭제된 복수 카드 복구
       if (entry.kind === 'multi_cards') {
         const targetAc = entry.aircraft_no || activeAircraft;
         const oldCards = Array.isArray(entry.cards) ? entry.cards : [];
@@ -1201,7 +1217,6 @@ export default function App() {
           detail: `${targetAc} 선택 삭제 카드 복구 (${oldCards.length}건)`,
         });
       } else if (entry.kind === 'checklist') {
-        // 2) 세부항목 복구
         const targetCard =
           cards.find((c) => c.id === entry.card_id) ||
           cards.find(
@@ -1864,6 +1879,7 @@ export default function App() {
     }
     setAddingItemCardId(targetCard.id);
     setInlineItemTitle('');
+    setInlineItemCaution('');
     if (targetCard.parent_id) {
       setExpandedParentIds((prev) => ({ ...prev, [targetCard.parent_id]: true }));
       setExpandedChildIds((prev) => ({ ...prev, [targetCard.id]: true }));
@@ -1933,6 +1949,7 @@ export default function App() {
   const handleCreateInlineChecklistItem = async (e, targetCard) => {
     e.preventDefault();
     const title = inlineItemTitle.trim();
+    const caution = inlineItemCaution.trim();
     if (!title) {
       setErrorMsg('세부 작업 항목 내용을 입력하세요.');
       return;
@@ -1940,37 +1957,62 @@ export default function App() {
 
     setErrorMsg('');
     const currentItems = checklists[targetCard.id] || [];
-    const { data: inserted, error } = await supabase
-      .from('card_checklist_items')
-      .insert([
-        {
-          card_id: targetCard.id,
-          title,
-          is_done: false,
-          sort_order: currentItems.length + 1,
-        },
-      ])
-      .select()
-      .single();
+    const basePayload = {
+      card_id: targetCard.id,
+      title,
+      is_done: false,
+      sort_order: currentItems.length + 1,
+    };
 
-    if (error) {
-      setErrorMsg(error.message);
-      return;
+    let insertedRow = null;
+    if (caution) {
+      const { data, error } = await supabase
+        .from('card_checklist_items')
+        .insert([{ ...basePayload, caution }])
+        .select()
+        .single();
+
+      if (error) {
+        const { data: fallbackData, error: fallbackErr } = await supabase
+          .from('card_checklist_items')
+          .insert([basePayload])
+          .select()
+          .single();
+        if (fallbackErr) {
+          setErrorMsg(fallbackErr.message);
+          return;
+        }
+        insertedRow = fallbackData ? { ...fallbackData, caution } : null;
+      } else {
+        insertedRow = data;
+      }
+    } else {
+      const { data, error } = await supabase
+        .from('card_checklist_items')
+        .insert([basePayload])
+        .select()
+        .single();
+      if (error) {
+        setErrorMsg(error.message);
+        return;
+      }
+      insertedRow = data;
     }
 
-    if (inserted) {
-      appendChecklistItemToState(targetCard.id, inserted);
+    if (insertedRow) {
+      appendChecklistItemToState(targetCard.id, insertedRow);
     }
 
     await writeLog({
       cardId: targetCard.id,
       cardNo: targetCard.card_no,
       actionType: 'CHECKLIST',
-      detail: `세부항목 추가: ${title}`,
+      detail: `세부항목 추가: ${title}${caution ? ` (주의: ${caution})` : ''}`,
       actor: targetCard.assignee || '현장작업자',
     });
 
     setInlineItemTitle('');
+    setInlineItemCaution('');
     if (targetCard.parent_id) {
       setExpandedParentIds((prev) => ({ ...prev, [targetCard.parent_id]: true }));
       setExpandedChildIds((prev) => ({ ...prev, [targetCard.id]: true }));
@@ -2062,42 +2104,59 @@ export default function App() {
     );
   };
 
-  const renderChecklistRow = (targetCard, item) => (
-    <div
-      key={item.id}
-      className="flex flex-wrap items-center justify-between gap-2 py-0.5"
-    >
-      <label className="flex cursor-pointer items-center gap-2">
-        <input
-          type="checkbox"
-          checked={!!item.is_done}
-          onChange={() => handleToggleChecklistItem(targetCard, item)}
-        />
-        <span className={item.is_done ? 'line-through text-slate-400' : 'text-slate-800'}>
-          {item.title}
-        </span>
-      </label>
+  const renderChecklistRow = (targetCard, item) => {
+    const isNdtItem = hasNdtKeyword(item.title) || hasNdtKeyword(item.caution);
 
-      <div className="flex items-center gap-1.5">
-        {item.is_done && item.completed_at && (
-          <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-            {checkedDateTime(item.completed_at)}
+    return (
+      <div
+        key={item.id}
+        className="flex flex-wrap items-center justify-between gap-2 py-0.5"
+      >
+        <label className="flex flex-wrap cursor-pointer items-center gap-1.5">
+          <input
+            type="checkbox"
+            checked={!!item.is_done}
+            onChange={() => handleToggleChecklistItem(targetCard, item)}
+          />
+          <span className={item.is_done ? 'line-through text-slate-400' : 'text-slate-800'}>
+            {item.title}
           </span>
-        )}
-        <button
-          type="button"
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            openDeleteChecklistModal(targetCard, item);
-          }}
-          className="rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700 hover:bg-red-100"
-        >
-          삭제
-        </button>
+          {isNdtItem && (
+            <span className="rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+              ⚠️ NDT
+            </span>
+          )}
+          {item.caution && (
+            <span
+              title={item.caution}
+              className="max-w-[260px] truncate rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800"
+            >
+              ⚠️ {item.caution}
+            </span>
+          )}
+        </label>
+
+        <div className="flex items-center gap-1.5">
+          {item.is_done && item.completed_at && (
+            <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+              {checkedDateTime(item.completed_at)}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              openDeleteChecklistModal(targetCard, item);
+            }}
+            className="rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700 hover:bg-red-100"
+          >
+            삭제
+          </button>
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   const renderInlineDetailPanel = (targetCard) => {
     const items = checklists[targetCard.id] || [];
@@ -2961,6 +3020,7 @@ export default function App() {
               const isAddingChildHere = addingChildParentId === main.id;
               const isAddingMainItemHere = addingItemCardId === main.id;
               const isMainSelected = selectedCardIds.includes(main.id);
+              const mainHasNdt = hasCardNdt(main, checklists, kids);
 
               const mainOwnDone = ownChecklist.filter((i) => i.is_done).length;
               const mainOwnPct = calcProgressPct(mainOwnDone, ownChecklist.length, main.status);
@@ -3004,6 +3064,11 @@ export default function App() {
                           <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-bold text-blue-800">
                             공정률 {groupPct}%
                           </span>
+                          {mainHasNdt && (
+                            <span className="rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                              ⚠️ NDT
+                            </span>
+                          )}
                           {kids.length > 0 && (
                             <span className="text-[11px] text-slate-500">
                               (직접 {mainOwnPct}%)
@@ -3182,8 +3247,15 @@ export default function App() {
                         type="text"
                         value={inlineItemTitle}
                         onChange={(e) => setInlineItemTitle(e.target.value)}
-                        placeholder="예: 패스너 체결 확인 / Sealant 도포 / QA 검사"
-                        className="min-w-[200px] flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5"
+                        placeholder="예: 패스너 체결 확인 / Sealant 도포 / PT·HFEC 검사"
+                        className="min-w-[180px] flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5"
+                      />
+                      <input
+                        type="text"
+                        value={inlineItemCaution}
+                        onChange={(e) => setInlineItemCaution(e.target.value)}
+                        placeholder="주의사항 (선택: 예) 엣지마진 2D / WET)"
+                        className="min-w-[180px] flex-1 rounded border border-rose-200 bg-rose-50/50 px-2.5 py-1.5"
                       />
                       <button
                         type="button"
@@ -3225,6 +3297,7 @@ export default function App() {
                         const isAddingChildItemHere = addingItemCardId === child.id;
                         const childStatusDates = getStatusDateSummary(child);
                         const isChildSelected = selectedCardIds.includes(child.id);
+                        const childHasNdt = hasCardNdt(child, checklists);
 
                         return (
                           <div
@@ -3260,6 +3333,11 @@ export default function App() {
                                     <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-800">
                                       {childPct}%
                                     </span>
+                                    {childHasNdt && (
+                                      <span className="rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                                        ⚠️ NDT
+                                      </span>
+                                    )}
                                     {items.length > 0 && (
                                       <span className="text-[11px] text-blue-600">
                                         ({doneCount}/{items.length})
@@ -3339,8 +3417,15 @@ export default function App() {
                                   type="text"
                                   value={inlineItemTitle}
                                   onChange={(e) => setInlineItemTitle(e.target.value)}
-                                  placeholder="예: 홀 가공 / 패스너 체결 / Sealant 도포"
+                                  placeholder="예: 홀 가공 / 패스너 체결 / PT·HFEC 검사"
                                   className="min-w-[180px] flex-1 rounded border border-slate-300 bg-white px-2 py-1"
+                                />
+                                <input
+                                  type="text"
+                                  value={inlineItemCaution}
+                                  onChange={(e) => setInlineItemCaution(e.target.value)}
+                                  placeholder="주의사항 (선택: 예) 오픈홀 전체 검사)"
+                                  className="min-w-[180px] flex-1 rounded border border-rose-200 bg-rose-50/50 px-2 py-1"
                                 />
                                 <button
                                   type="button"

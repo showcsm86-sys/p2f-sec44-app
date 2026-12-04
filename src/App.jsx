@@ -33,8 +33,10 @@ const DELAY_TAG_OPTIONS = [
 
 const STORAGE_AIRCRAFT_KEY = 'p2f_sec44_aircraft_list_v1';
 const STORAGE_BACKUP_KEY = 'p2f_sec44_aircraft_backups_v1';
+const STORAGE_DELETED_TRASH_KEY = 'p2f_sec44_deleted_trash_v1';
 const GANTT_CHANNEL_NAME = 'p2f_sec44_gantt_sync_v1';
 const MAX_LOCAL_BACKUPS = 5;
+const MAX_TRASH_ITEMS = 10;
 
 const EMPTY_NEW_CARD = {
   card_no: '',
@@ -634,6 +636,13 @@ export default function App() {
     return Array.isArray(list) ? list : [];
   });
 
+  const [deletedTrash, setDeletedTrash] = useState(() => {
+    const list = loadJson(STORAGE_DELETED_TRASH_KEY, []);
+    return Array.isArray(list) ? list : [];
+  });
+  const [showTrashModal, setShowTrashModal] = useState(false);
+  const [restoringId, setRestoringId] = useState(null);
+
   const [activeAircraft, setActiveAircraft] = useState(() => {
     if (paramAircraft) return paramAircraft;
     const list = loadJson(STORAGE_AIRCRAFT_KEY, DEFAULT_AIRCRAFTS);
@@ -776,6 +785,14 @@ export default function App() {
     setOpenDetailCardId((prev) => (prev === cardId ? null : cardId));
   };
 
+  const pushDeletedSnapshot = (entry) => {
+    setDeletedTrash((prev) => {
+      const next = [entry, ...prev].slice(0, MAX_TRASH_ITEMS);
+      saveJson(STORAGE_DELETED_TRASH_KEY, next);
+      return next;
+    });
+  };
+
   const openDeleteCardModal = (targetCard) => {
     const isParentCard = !targetCard.parent_id;
     const childCards = isParentCard
@@ -849,6 +866,64 @@ export default function App() {
     [activeAircraft]
   );
 
+  const loadAircraftWorkspace = useCallback(async (aircraftNo) => {
+    setLoading(true);
+    setErrorMsg('');
+
+    try {
+      const { data: allAircraftRows } = await supabase.from('job_cards').select('aircraft_no');
+
+      if (allAircraftRows && allAircraftRows.length > 0) {
+        const dbAircrafts = allAircraftRows.map((r) => r.aircraft_no);
+        setAircraftList((prev) => {
+          const merged = Array.from(
+            new Set([...DEFAULT_AIRCRAFTS, ...prev, ...dbAircrafts].filter(Boolean))
+          );
+          saveJson(STORAGE_AIRCRAFT_KEY, merged);
+          return merged;
+        });
+      }
+
+      const { data: cardRows, error: cardError } = await supabase
+        .from('job_cards')
+        .select('*')
+        .eq('aircraft_no', aircraftNo)
+        .order('sort_order', { ascending: true })
+        .order('card_no', { ascending: true });
+
+      if (cardError) throw cardError;
+
+      const currentCards = cardRows || [];
+      setCards(currentCards);
+
+      const cardIds = currentCards.map((c) => c.id);
+      if (cardIds.length > 0) {
+        const { data: itemRows, error: itemError } = await supabase
+          .from('card_checklist_items')
+          .select('*')
+          .in('card_id', cardIds)
+          .order('sort_order', { ascending: true })
+          .order('created_at', { ascending: true });
+
+        if (itemError) throw itemError;
+
+        const grouped = {};
+        for (const item of itemRows || []) {
+          if (!grouped[item.card_id]) grouped[item.card_id] = [];
+          grouped[item.card_id].push(item);
+        }
+        setChecklists(grouped);
+      } else {
+        setChecklists({});
+      }
+    } catch (err) {
+      console.error('워크스페이스 로드 오류:', err);
+      setErrorMsg(err.message || '데이터를 불러오는 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   const handleConfirmDelete = async (e) => {
     e.preventDefault();
     if (deletingTarget) return;
@@ -863,6 +938,7 @@ export default function App() {
     setNoticeMsg('');
 
     try {
+      // 1) 세부항목 1개 삭제 + 복구용 스냅샷 저장
       if (deleteModal.kind === 'checklist' && deleteModal.card && deleteModal.item) {
         const targetCard = deleteModal.card;
         const targetItem = deleteModal.item;
@@ -872,6 +948,17 @@ export default function App() {
           .delete()
           .eq('id', targetItem.id);
         if (itemErr) throw itemErr;
+
+        pushDeletedSnapshot({
+          id: `trash_${Date.now()}`,
+          deleted_at: new Date().toISOString(),
+          aircraft_no: activeAircraft,
+          kind: 'checklist',
+          label: `[${targetCard.card_no}] 세부항목: ${targetItem.title}`,
+          card_no: targetCard.card_no,
+          card_id: targetCard.id,
+          item: targetItem,
+        });
 
         setChecklists((prev) => ({
           ...prev,
@@ -886,11 +973,14 @@ export default function App() {
           actor: targetCard.assignee || '현장작업자',
         });
 
-        setNoticeMsg(`[${targetCard.card_no}] 세부항목 '${targetItem.title}'이 삭제되었습니다.`);
+        setNoticeMsg(
+          `[${targetCard.card_no}] 세부항목 '${targetItem.title}'이 삭제되었습니다. (상단 [삭제 복구]에서 되돌릴 수 있습니다)`
+        );
         closeDeleteModal();
         return;
       }
 
+      // 2) 상위카드 또는 하위카드 삭제 + 복구용 스냅샷 저장
       const targetCard = deleteModal.card;
       if (!targetCard) return;
 
@@ -900,6 +990,16 @@ export default function App() {
         : [];
       const childIds = childCards.map((c) => c.id);
       const cardIdsToDelete = [targetCard.id, ...childIds];
+
+      const snapshotChecklistsByCardNo = {};
+      for (const c of [targetCard, ...childCards]) {
+        const key = String(c.card_no || '').trim().toUpperCase();
+        snapshotChecklistsByCardNo[key] = checklists[c.id] || [];
+      }
+
+      const parentCardRecord = !isParentCard
+        ? cards.find((c) => c.id === targetCard.parent_id) || null
+        : null;
 
       const { error: checklistDelErr } = await supabase
         .from('card_checklist_items')
@@ -922,6 +1022,20 @@ export default function App() {
         .eq('id', targetCard.id)
         .eq('aircraft_no', activeAircraft);
       if (cardDelErr) throw cardDelErr;
+
+      pushDeletedSnapshot({
+        id: `trash_${Date.now()}`,
+        deleted_at: new Date().toISOString(),
+        aircraft_no: activeAircraft,
+        kind: isParentCard ? 'parent_card' : 'child_card',
+        label: `[${targetCard.card_no}] ${targetCard.description}${
+          childCards.length > 0 ? ` (하위 ${childCards.length}개 포함)` : ''
+        }`,
+        card: targetCard,
+        parent_card_no: parentCardRecord?.card_no || '',
+        child_cards: childCards,
+        checklists_by_card_no: snapshotChecklistsByCardNo,
+      });
 
       const removedIdSet = new Set(cardIdsToDelete);
       setCards((prev) => prev.filter((c) => !removedIdSet.has(c.id)));
@@ -950,7 +1064,7 @@ export default function App() {
       setNoticeMsg(
         `[${targetCard.card_no}] ${isParentCard ? '상위카드' : '하위카드'}${
           childIds.length > 0 ? ` 및 하위카드 ${childIds.length}개` : ''
-        }가 삭제되었습니다.`
+        }가 삭제되었습니다. (상단 [삭제 복구]에서 되돌릴 수 있습니다)`
       );
       closeDeleteModal();
     } catch (err) {
@@ -958,6 +1072,162 @@ export default function App() {
       setErrorMsg(err.message || '삭제 중 오류가 발생했습니다.');
     } finally {
       setDeletingTarget(false);
+    }
+  };
+
+  const handleRestoreTrashEntry = async (entry) => {
+    if (!entry || restoringId) return;
+    setRestoringId(entry.id);
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      // 1) 세부항목 복구
+      if (entry.kind === 'checklist') {
+        const targetCard =
+          cards.find((c) => c.id === entry.card_id) ||
+          cards.find(
+            (c) =>
+              String(c.card_no || '').trim().toUpperCase() ===
+              String(entry.card_no || '').trim().toUpperCase()
+          );
+
+        if (!targetCard) {
+          throw new Error(
+            `대상 카드 [${entry.card_no}]가 현재 존재하지 않습니다. 상위/하위 카드를 먼저 복구해 주세요.`
+          );
+        }
+
+        const { id: _oldId, created_at: _oldCreated, ...itemPayload } = entry.item;
+        const { error: insErr } = await supabase.from('card_checklist_items').insert([
+          {
+            ...itemPayload,
+            card_id: targetCard.id,
+          },
+        ]);
+        if (insErr) throw insErr;
+
+        await writeLog({
+          cardId: targetCard.id,
+          cardNo: targetCard.card_no,
+          actionType: 'CHECKLIST',
+          detail: `세부항목 복구: ${entry.item.title}`,
+        });
+      } else {
+        // 2) 상위카드 또는 하위카드(+세부항목) 복구
+        const {
+          id: _oldCardId,
+          created_at: _oldCardCreated,
+          updated_at: _oldCardUpdated,
+          ...mainPayload
+        } = entry.card;
+
+        let resolvedParentId = null;
+        if (entry.kind === 'child_card') {
+          const parentInState =
+            cards.find((c) => c.id === entry.card.parent_id) ||
+            cards.find(
+              (c) =>
+                !c.parent_id &&
+                String(c.card_no || '').trim().toUpperCase() ===
+                  String(entry.parent_card_no || '').trim().toUpperCase()
+            );
+          resolvedParentId = parentInState ? parentInState.id : null;
+        }
+
+        const { data: restoredMain, error: mainErr } = await supabase
+          .from('job_cards')
+          .insert([
+            {
+              ...mainPayload,
+              aircraft_no: entry.aircraft_no || activeAircraft,
+              parent_id: entry.kind === 'child_card' ? resolvedParentId : null,
+            },
+          ])
+          .select()
+          .single();
+        if (mainErr) throw mainErr;
+
+        const restoredMapByCardNo = new Map();
+        restoredMapByCardNo.set(
+          String(restoredMain.card_no || '').trim().toUpperCase(),
+          restoredMain
+        );
+
+        // 하위카드들도 함께 복구
+        if (Array.isArray(entry.child_cards) && entry.child_cards.length > 0) {
+          for (const child of entry.child_cards) {
+            const {
+              id: _cId,
+              created_at: _cCreated,
+              updated_at: _cUpdated,
+              ...childPayload
+            } = child;
+
+            const { data: restoredChild, error: cErr } = await supabase
+              .from('job_cards')
+              .insert([
+                {
+                  ...childPayload,
+                  aircraft_no: entry.aircraft_no || activeAircraft,
+                  parent_id: restoredMain.id,
+                },
+              ])
+              .select()
+              .single();
+            if (cErr) throw cErr;
+
+            restoredMapByCardNo.set(
+              String(restoredChild.card_no || '').trim().toUpperCase(),
+              restoredChild
+            );
+          }
+        }
+
+        // 복구된 카드들의 세부항목도 다시 삽입
+        const checklistRowsToInsert = [];
+        const byCardNo = entry.checklists_by_card_no || {};
+        for (const [cardNoKey, items] of Object.entries(byCardNo)) {
+          const targetRestored = restoredMapByCardNo.get(cardNoKey);
+          if (!targetRestored || !Array.isArray(items)) continue;
+          for (const it of items) {
+            const { id: _itId, created_at: _itCreated, ...restItem } = it;
+            checklistRowsToInsert.push({
+              ...restItem,
+              card_id: targetRestored.id,
+            });
+          }
+        }
+
+        if (checklistRowsToInsert.length > 0) {
+          const { error: clErr } = await supabase
+            .from('card_checklist_items')
+            .insert(checklistRowsToInsert);
+          if (clErr) throw clErr;
+        }
+
+        await writeLog({
+          cardId: restoredMain.id,
+          cardNo: restoredMain.card_no,
+          actionType: 'STATUS',
+          detail: `삭제 항목 복구 (${restoredMain.card_no})`,
+        });
+      }
+
+      // 복구 완료 후 휴지통 목록에서 제거
+      setDeletedTrash((prev) => {
+        const next = prev.filter((t) => t.id !== entry.id);
+        saveJson(STORAGE_DELETED_TRASH_KEY, next);
+        return next;
+      });
+
+      await loadAircraftWorkspace(activeAircraft);
+      setNoticeMsg(`복구 완료: ${entry.label}`);
+    } catch (err) {
+      console.error('복구 오류:', err);
+      setErrorMsg(err.message || '삭제 항목 복구 중 오류가 발생했습니다.');
+    } finally {
+      setRestoringId(null);
     }
   };
 
@@ -1032,64 +1302,6 @@ export default function App() {
       setDeletingAircraft(false);
     }
   };
-
-  const loadAircraftWorkspace = useCallback(async (aircraftNo) => {
-    setLoading(true);
-    setErrorMsg('');
-
-    try {
-      const { data: allAircraftRows } = await supabase.from('job_cards').select('aircraft_no');
-
-      if (allAircraftRows && allAircraftRows.length > 0) {
-        const dbAircrafts = allAircraftRows.map((r) => r.aircraft_no);
-        setAircraftList((prev) => {
-          const merged = Array.from(
-            new Set([...DEFAULT_AIRCRAFTS, ...prev, ...dbAircrafts].filter(Boolean))
-          );
-          saveJson(STORAGE_AIRCRAFT_KEY, merged);
-          return merged;
-        });
-      }
-
-      const { data: cardRows, error: cardError } = await supabase
-        .from('job_cards')
-        .select('*')
-        .eq('aircraft_no', aircraftNo)
-        .order('sort_order', { ascending: true })
-        .order('card_no', { ascending: true });
-
-      if (cardError) throw cardError;
-
-      const currentCards = cardRows || [];
-      setCards(currentCards);
-
-      const cardIds = currentCards.map((c) => c.id);
-      if (cardIds.length > 0) {
-        const { data: itemRows, error: itemError } = await supabase
-          .from('card_checklist_items')
-          .select('*')
-          .in('card_id', cardIds)
-          .order('sort_order', { ascending: true })
-          .order('created_at', { ascending: true });
-
-        if (itemError) throw itemError;
-
-        const grouped = {};
-        for (const item of itemRows || []) {
-          if (!grouped[item.card_id]) grouped[item.card_id] = [];
-          grouped[item.card_id].push(item);
-        }
-        setChecklists(grouped);
-      } else {
-        setChecklists({});
-      }
-    } catch (err) {
-      console.error('워크스페이스 로드 오류:', err);
-      setErrorMsg(err.message || '데이터를 불러오는 중 오류가 발생했습니다.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
 
   useEffect(() => {
     setZoneFilter('전체');
@@ -2142,9 +2354,77 @@ export default function App() {
   }
 
   const canDeleteActiveAircraft = !DEFAULT_AIRCRAFTS.includes(activeAircraft);
+  const trashForActiveAircraft = deletedTrash.filter(
+    (t) => !t.aircraft_no || t.aircraft_no === activeAircraft
+  );
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
+      {/* 삭제된 항목 복구(Undo) 모달 */}
+      {showTrashModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <div className="w-full max-w-2xl space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  [{activeAircraft}] 최근 삭제 항목 복구 (최대 {MAX_TRASH_ITEMS}건)
+                </h3>
+                <p className="text-slate-500">
+                  실수로 삭제한 상위카드(하위·세부항목 포함), 하위카드, 세부항목을 다시 되돌립니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTrashModal(false)}
+                className="rounded border border-slate-300 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-100"
+              >
+                닫기
+              </button>
+            </div>
+
+            {trashForActiveAircraft.length === 0 ? (
+              <div className="rounded-xl bg-slate-50 p-6 text-center text-slate-500">
+                현재 {activeAircraft}에서 복구할 수 있는 삭제 기록이 없습니다.
+              </div>
+            ) : (
+              <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
+                {trashForActiveAircraft.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
+                          {entry.kind === 'checklist'
+                            ? '세부항목'
+                            : entry.kind === 'parent_card'
+                            ? '상위카드'
+                            : '하위카드'}
+                        </span>
+                        <span className="truncate font-bold text-slate-900">{entry.label}</span>
+                      </div>
+                      <div className="mt-1 text-[11px] text-slate-500">
+                        삭제 시각: {checkedDateTime(entry.deleted_at)}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={restoringId === entry.id}
+                      onClick={() => handleRestoreTrashEntry(entry)}
+                      className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      {restoringId === entry.id ? '복구 중...' : '되돌리기(복구)'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* 카드 & 공정 일괄등록 모달 */}
       {showQuickBulkModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
@@ -2309,7 +2589,7 @@ export default function App() {
                 <div className="font-bold">대상 카드: [{deleteModal.card?.card_no}]</div>
                 <div className="font-semibold">세부항목: {deleteModal.item?.title}</div>
                 <p className="text-[11px] leading-relaxed">
-                  선택한 세부항목 1개만 삭제되며, 삭제 후에는 복구할 수 없습니다.
+                  선택한 세부항목 1개만 삭제됩니다. (삭제 후 상단 <strong>[삭제 복구]</strong>에서 되돌릴 수 있습니다.)
                 </p>
               </div>
             ) : (
@@ -2335,7 +2615,7 @@ export default function App() {
 
             {deleteModal.secondStepConfirmed && (
               <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 font-semibold text-amber-900">
-                2차 확인입니다. 정말 삭제하시겠습니까? 삭제 후에는 되돌릴 수 없습니다.
+                2차 확인입니다. 정말 삭제하시겠습니까? (실수 시 상단 [삭제 복구]에서 되돌릴 수 있습니다)
               </div>
             )}
 
@@ -2471,6 +2751,16 @@ export default function App() {
                 className="rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
               >
                 일괄등록
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorMsg('');
+                  setShowTrashModal(true);
+                }}
+                className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-sm font-semibold text-amber-900 hover:bg-amber-100"
+              >
+                삭제 복구 ({trashForActiveAircraft.length})
               </button>
             </div>
           </div>

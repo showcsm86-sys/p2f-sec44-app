@@ -676,6 +676,18 @@ export default function App() {
     date: todayStr(),
   });
 
+  const [deleteModal, setDeleteModal] = useState({
+    open: false,
+    kind: 'card', // 'card' | 'checklist'
+    card: null,
+    item: null,
+    isParent: false,
+    childCount: 0,
+    checklistCount: 0,
+    secondStepConfirmed: false,
+  });
+  const [deletingTarget, setDeletingTarget] = useState(false);
+
   const [editForm, setEditForm] = useState({
     assignee: '',
     zone: 'Center Tank',
@@ -764,6 +776,60 @@ export default function App() {
     setOpenDetailCardId((prev) => (prev === cardId ? null : cardId));
   };
 
+  const openDeleteCardModal = (targetCard) => {
+    const isParentCard = !targetCard.parent_id;
+    const childCards = isParentCard
+      ? cards.filter((c) => c.parent_id === targetCard.id)
+      : [];
+    const targetCardIds = [targetCard.id, ...childCards.map((c) => c.id)];
+    const relatedChecklistCount = targetCardIds.reduce(
+      (sum, id) => sum + (checklists[id]?.length || 0),
+      0
+    );
+
+    setErrorMsg('');
+    setNoticeMsg('');
+    setDeleteModal({
+      open: true,
+      kind: 'card',
+      card: targetCard,
+      item: null,
+      isParent: isParentCard,
+      childCount: childCards.length,
+      checklistCount: relatedChecklistCount,
+      secondStepConfirmed: false,
+    });
+  };
+
+  const openDeleteChecklistModal = (targetCard, targetItem) => {
+    setErrorMsg('');
+    setNoticeMsg('');
+    setDeleteModal({
+      open: true,
+      kind: 'checklist',
+      card: targetCard,
+      item: targetItem,
+      isParent: false,
+      childCount: 0,
+      checklistCount: 1,
+      secondStepConfirmed: false,
+    });
+  };
+
+  const closeDeleteModal = () => {
+    if (deletingTarget) return;
+    setDeleteModal({
+      open: false,
+      kind: 'card',
+      card: null,
+      item: null,
+      isParent: false,
+      childCount: 0,
+      checklistCount: 0,
+      secondStepConfirmed: false,
+    });
+  };
+
   const writeLog = useCallback(
     async ({ cardId = null, cardNo, actionType, detail, actor = '현장작업자' }) => {
       const { error } = await supabase.from('activity_logs').insert([
@@ -782,6 +848,118 @@ export default function App() {
     },
     [activeAircraft]
   );
+
+  const handleConfirmDelete = async (e) => {
+    e.preventDefault();
+    if (deletingTarget) return;
+
+    if (!deleteModal.secondStepConfirmed) {
+      setDeleteModal((prev) => ({ ...prev, secondStepConfirmed: true }));
+      return;
+    }
+
+    setDeletingTarget(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      if (deleteModal.kind === 'checklist' && deleteModal.card && deleteModal.item) {
+        const targetCard = deleteModal.card;
+        const targetItem = deleteModal.item;
+
+        const { error: itemErr } = await supabase
+          .from('card_checklist_items')
+          .delete()
+          .eq('id', targetItem.id);
+        if (itemErr) throw itemErr;
+
+        setChecklists((prev) => ({
+          ...prev,
+          [targetCard.id]: (prev[targetCard.id] || []).filter((i) => i.id !== targetItem.id),
+        }));
+
+        await writeLog({
+          cardId: targetCard.id,
+          cardNo: targetCard.card_no,
+          actionType: 'CHECKLIST',
+          detail: `세부항목 삭제: ${targetItem.title}`,
+          actor: targetCard.assignee || '현장작업자',
+        });
+
+        setNoticeMsg(`[${targetCard.card_no}] 세부항목 '${targetItem.title}'이 삭제되었습니다.`);
+        closeDeleteModal();
+        return;
+      }
+
+      const targetCard = deleteModal.card;
+      if (!targetCard) return;
+
+      const isParentCard = !targetCard.parent_id;
+      const childCards = isParentCard
+        ? cards.filter((c) => c.parent_id === targetCard.id)
+        : [];
+      const childIds = childCards.map((c) => c.id);
+      const cardIdsToDelete = [targetCard.id, ...childIds];
+
+      const { error: checklistDelErr } = await supabase
+        .from('card_checklist_items')
+        .delete()
+        .in('card_id', cardIdsToDelete);
+      if (checklistDelErr) throw checklistDelErr;
+
+      if (childIds.length > 0) {
+        const { error: childDelErr } = await supabase
+          .from('job_cards')
+          .delete()
+          .in('id', childIds)
+          .eq('aircraft_no', activeAircraft);
+        if (childDelErr) throw childDelErr;
+      }
+
+      const { error: cardDelErr } = await supabase
+        .from('job_cards')
+        .delete()
+        .eq('id', targetCard.id)
+        .eq('aircraft_no', activeAircraft);
+      if (cardDelErr) throw cardDelErr;
+
+      const removedIdSet = new Set(cardIdsToDelete);
+      setCards((prev) => prev.filter((c) => !removedIdSet.has(c.id)));
+      setChecklists((prev) => {
+        const next = { ...prev };
+        for (const id of cardIdsToDelete) {
+          delete next[id];
+        }
+        return next;
+      });
+
+      if (removedIdSet.has(openDetailCardId)) {
+        setOpenDetailCardId(null);
+      }
+
+      await writeLog({
+        cardId: targetCard.id,
+        cardNo: targetCard.card_no,
+        actionType: 'STATUS',
+        detail: `${activeAircraft} ${isParentCard ? '상위카드' : '하위카드'} 삭제 (${
+          targetCard.card_no
+        }${childIds.length > 0 ? `, 하위카드 ${childIds.length}개 포함` : ''})`,
+        actor: targetCard.assignee || '현장작업자',
+      });
+
+      setNoticeMsg(
+        `[${targetCard.card_no}] ${isParentCard ? '상위카드' : '하위카드'}${
+          childIds.length > 0 ? ` 및 하위카드 ${childIds.length}개` : ''
+        }가 삭제되었습니다.`
+      );
+      closeDeleteModal();
+    } catch (err) {
+      console.error('삭제 처리 오류:', err);
+      setErrorMsg(err.message || '삭제 중 오류가 발생했습니다.');
+    } finally {
+      setDeletingTarget(false);
+    }
+  };
 
   const handleAddAircraft = (e) => {
     e.preventDefault();
@@ -1115,7 +1293,6 @@ export default function App() {
       let createdCardsCount = 0;
       let updatedCardsCount = 0;
 
-      // 1단계: 마스터 / 별도 카드 생성 또는 누락 메타 업데이트
       for (const r of parsedRows) {
         if (!r.card_no || r.card_type === '하위') continue;
         const key = r.card_no.toUpperCase();
@@ -1174,7 +1351,6 @@ export default function App() {
         }
       }
 
-      // 2단계: 하위 카드 생성 또는 상위 연결/메타 업데이트
       for (const r of parsedRows) {
         if (!r.card_no || r.card_type !== '하위') continue;
         const key = r.card_no.toUpperCase();
@@ -1232,7 +1408,6 @@ export default function App() {
         }
       }
 
-      // 3단계: 세부 체크리스트 항목 추가 (기존 동일 제목은 중복 방지)
       const targetCardIds = Array.from(
         new Set(
           parsedRows
@@ -1656,6 +1831,43 @@ export default function App() {
     );
   };
 
+  const renderChecklistRow = (targetCard, item) => (
+    <div
+      key={item.id}
+      className="flex flex-wrap items-center justify-between gap-2 py-0.5"
+    >
+      <label className="flex cursor-pointer items-center gap-2">
+        <input
+          type="checkbox"
+          checked={!!item.is_done}
+          onChange={() => handleToggleChecklistItem(targetCard, item)}
+        />
+        <span className={item.is_done ? 'line-through text-slate-400' : 'text-slate-800'}>
+          {item.title}
+        </span>
+      </label>
+
+      <div className="flex items-center gap-1.5">
+        {item.is_done && item.completed_at && (
+          <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+            {checkedDateTime(item.completed_at)}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            openDeleteChecklistModal(targetCard, item);
+          }}
+          className="rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700 hover:bg-red-100"
+        >
+          삭제
+        </button>
+      </div>
+    </div>
+  );
+
   const renderInlineDetailPanel = (targetCard) => {
     const items = checklists[targetCard.id] || [];
     const doneCount = items.filter((i) => i.is_done).length;
@@ -1727,28 +1939,7 @@ export default function App() {
           {items.length === 0 ? (
             <p className="text-[11px] text-slate-400">등록된 세부 체크 항목이 없습니다.</p>
           ) : (
-            items.map((item) => (
-              <label
-                key={item.id}
-                className="flex flex-wrap items-center justify-between gap-2 py-0.5"
-              >
-                <span className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={!!item.is_done}
-                    onChange={() => handleToggleChecklistItem(targetCard, item)}
-                  />
-                  <span className={item.is_done ? 'line-through text-slate-400' : 'text-slate-800'}>
-                    {item.title}
-                  </span>
-                </span>
-                {item.is_done && item.completed_at && (
-                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-                    {checkedDateTime(item.completed_at)}
-                  </span>
-                )}
-              </label>
-            ))
+            items.map((item) => renderChecklistRow(targetCard, item))
           )}
 
           <div className="flex gap-1.5 pt-1">
@@ -2085,6 +2276,88 @@ export default function App() {
                 className="rounded-lg bg-blue-600 px-4 py-1.5 font-bold text-white hover:bg-blue-700"
               >
                 사유 저장 및 상태 변경
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 삭제 경고 및 2차 확인 모달 */}
+      {deleteModal.open && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 p-4">
+          <form
+            onSubmit={handleConfirmDelete}
+            className="w-full max-w-md space-y-3 rounded-2xl border border-red-200 bg-white p-5 text-xs shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-red-700">
+                {deleteModal.secondStepConfirmed
+                  ? '2차 최종 삭제 확인'
+                  : '삭제 전 경고 안내 (1차)'}
+              </h3>
+              <span className="rounded bg-red-100 px-2 py-0.5 font-bold text-red-800">
+                {deleteModal.kind === 'checklist'
+                  ? '세부항목'
+                  : deleteModal.isParent
+                  ? '상위카드'
+                  : '하위카드'}
+              </span>
+            </div>
+
+            {deleteModal.kind === 'checklist' ? (
+              <div className="space-y-1 rounded-xl border border-red-200 bg-red-50 p-3 text-red-900">
+                <div className="font-bold">대상 카드: [{deleteModal.card?.card_no}]</div>
+                <div className="font-semibold">세부항목: {deleteModal.item?.title}</div>
+                <p className="text-[11px] leading-relaxed">
+                  선택한 세부항목 1개만 삭제되며, 삭제 후에는 복구할 수 없습니다.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-1 rounded-xl border border-red-200 bg-red-50 p-3 text-red-900">
+                <div className="font-bold">
+                  대상: [{deleteModal.card?.card_no}] {deleteModal.card?.description}
+                </div>
+                <p className="text-[11px] leading-relaxed">
+                  {deleteModal.isParent ? (
+                    <>
+                      상위카드를 삭제하면 연결된 <strong>하위카드 {deleteModal.childCount}개</strong>와
+                      관련 <strong>세부항목</strong>이 함께 삭제됩니다.
+                    </>
+                  ) : (
+                    <>
+                      하위카드를 삭제하면 해당 카드와 연결된 <strong>세부항목</strong>이 함께
+                      삭제됩니다.
+                    </>
+                  )}
+                </p>
+              </div>
+            )}
+
+            {deleteModal.secondStepConfirmed && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 font-semibold text-amber-900">
+                2차 확인입니다. 정말 삭제하시겠습니까? 삭제 후에는 되돌릴 수 없습니다.
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingTarget}
+                onClick={closeDeleteModal}
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                disabled={deletingTarget}
+                className="rounded-lg bg-red-600 px-4 py-1.5 font-bold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {deletingTarget
+                  ? '삭제 중...'
+                  : deleteModal.secondStepConfirmed
+                  ? '2차 확인 · 삭제 실행'
+                  : '경고 확인 · 2차 확인'}
               </button>
             </div>
           </form>
@@ -2441,6 +2714,14 @@ export default function App() {
                           </option>
                         ))}
                       </select>
+
+                      <button
+                        type="button"
+                        onClick={() => openDeleteCardModal(main)}
+                        className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
+                      >
+                        삭제
+                      </button>
                     </div>
                   </div>
 
@@ -2571,32 +2852,7 @@ export default function App() {
                         </span>
                         <span>공정률 {mainOwnPct}%</span>
                       </div>
-                      {ownChecklist.map((item) => (
-                        <label
-                          key={item.id}
-                          className="flex cursor-pointer flex-wrap items-center justify-between gap-2 py-0.5"
-                        >
-                          <span className="flex items-center gap-2">
-                            <input
-                              type="checkbox"
-                              checked={!!item.is_done}
-                              onChange={() => handleToggleChecklistItem(main, item)}
-                            />
-                            <span
-                              className={
-                                item.is_done ? 'line-through text-slate-400' : 'text-slate-800'
-                              }
-                            >
-                              {item.title}
-                            </span>
-                          </span>
-                          {item.is_done && item.completed_at && (
-                            <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-                              체크: {checkedDateTime(item.completed_at)}
-                            </span>
-                          )}
-                        </label>
-                      ))}
+                      {ownChecklist.map((item) => renderChecklistRow(main, item))}
                     </div>
                   )}
 
@@ -2694,6 +2950,17 @@ export default function App() {
                                     </option>
                                   ))}
                                 </select>
+
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openDeleteCardModal(child);
+                                  }}
+                                  className="rounded border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-100"
+                                >
+                                  삭제
+                                </button>
                               </div>
                             </div>
 
@@ -2739,34 +3006,7 @@ export default function App() {
 
                             {items.length > 0 && childExpanded && (
                               <div className="mt-2 space-y-1 rounded border border-emerald-100 bg-white px-2.5 py-1.5 text-xs">
-                                {items.map((item) => (
-                                  <label
-                                    key={item.id}
-                                    className="flex cursor-pointer flex-wrap items-center justify-between gap-2 py-0.5"
-                                  >
-                                    <span className="flex items-center gap-2">
-                                      <input
-                                        type="checkbox"
-                                        checked={!!item.is_done}
-                                        onChange={() => handleToggleChecklistItem(child, item)}
-                                      />
-                                      <span
-                                        className={
-                                          item.is_done
-                                            ? 'line-through text-slate-400'
-                                            : 'text-slate-800'
-                                        }
-                                      >
-                                        {item.title}
-                                      </span>
-                                    </span>
-                                    {item.is_done && item.completed_at && (
-                                      <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-                                        체크: {checkedDateTime(item.completed_at)}
-                                      </span>
-                                    )}
-                                  </label>
-                                ))}
+                                {items.map((item) => renderChecklistRow(child, item))}
                               </div>
                             )}
                           </div>

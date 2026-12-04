@@ -688,11 +688,10 @@ export default function App() {
 
   const [deleteModal, setDeleteModal] = useState({
     open: false,
-    kind: 'card', // 'card' | 'checklist' | 'multi_card'
+    kind: 'multi_card', // 'checklist' | 'multi_card'
     card: null,
     item: null,
     selectedCards: [],
-    isParent: false,
     childCount: 0,
     checklistCount: 0,
     secondStepConfirmed: false,
@@ -801,32 +800,6 @@ export default function App() {
     });
   };
 
-  const openDeleteCardModal = (targetCard) => {
-    const isParentCard = !targetCard.parent_id;
-    const childCards = isParentCard
-      ? cards.filter((c) => c.parent_id === targetCard.id)
-      : [];
-    const targetCardIds = [targetCard.id, ...childCards.map((c) => c.id)];
-    const relatedChecklistCount = targetCardIds.reduce(
-      (sum, id) => sum + (checklists[id]?.length || 0),
-      0
-    );
-
-    setErrorMsg('');
-    setNoticeMsg('');
-    setDeleteModal({
-      open: true,
-      kind: 'card',
-      card: targetCard,
-      item: null,
-      selectedCards: [],
-      isParent: isParentCard,
-      childCount: childCards.length,
-      checklistCount: relatedChecklistCount,
-      secondStepConfirmed: false,
-    });
-  };
-
   const openSelectedCardsDeleteModal = () => {
     if (selectedCardIds.length === 0) return;
     const selectedSet = new Set(selectedCardIds);
@@ -860,7 +833,6 @@ export default function App() {
       card: null,
       item: null,
       selectedCards: chosenCards,
-      isParent: false,
       childCount: extraChildCount,
       checklistCount: totalChecklistCount,
       secondStepConfirmed: false,
@@ -876,7 +848,6 @@ export default function App() {
       card: targetCard,
       item: targetItem,
       selectedCards: [],
-      isParent: false,
       childCount: 0,
       checklistCount: 1,
       secondStepConfirmed: false,
@@ -887,11 +858,10 @@ export default function App() {
     if (deletingTarget) return;
     setDeleteModal({
       open: false,
-      kind: 'card',
+      kind: 'multi_card',
       card: null,
       item: null,
       selectedCards: [],
-      isParent: false,
       childCount: 0,
       checklistCount: 0,
       secondStepConfirmed: false,
@@ -989,7 +959,7 @@ export default function App() {
     setNoticeMsg('');
 
     try {
-      // 0) 선택된 복수 카드 삭제 + 복구용 스냅샷 저장
+      // 1) 선택된 카드 삭제 + 복구용 스냅샷 저장
       if (deleteModal.kind === 'multi_card' && Array.isArray(deleteModal.selectedCards)) {
         const chosenCards = deleteModal.selectedCards;
         if (chosenCards.length === 0) return;
@@ -1097,7 +1067,7 @@ export default function App() {
         return;
       }
 
-      // 1) 세부항목 1개 삭제 + 복구용 스냅샷 저장
+      // 2) 세부항목 1개 삭제 + 복구용 스냅샷 저장
       if (deleteModal.kind === 'checklist' && deleteModal.card && deleteModal.item) {
         const targetCard = deleteModal.card;
         const targetItem = deleteModal.item;
@@ -1136,97 +1106,7 @@ export default function App() {
           `[${targetCard.card_no}] 세부항목 '${targetItem.title}'이 삭제되었습니다. (상단 [삭제 복구]에서 되돌릴 수 있습니다)`
         );
         closeDeleteModal();
-        return;
       }
-
-      // 2) 상위카드 또는 하위카드 삭제 + 복구용 스냅샷 저장
-      const targetCard = deleteModal.card;
-      if (!targetCard) return;
-
-      const isParentCard = !targetCard.parent_id;
-      const childCards = isParentCard
-        ? cards.filter((c) => c.parent_id === targetCard.id)
-        : [];
-      const childIds = childCards.map((c) => c.id);
-      const cardIdsToDelete = [targetCard.id, ...childIds];
-
-      const snapshotChecklistsByCardNo = {};
-      for (const c of [targetCard, ...childCards]) {
-        const key = String(c.card_no || '').trim().toUpperCase();
-        snapshotChecklistsByCardNo[key] = checklists[c.id] || [];
-      }
-
-      const parentCardRecord = !isParentCard
-        ? cards.find((c) => c.id === targetCard.parent_id) || null
-        : null;
-
-      const { error: checklistDelErr } = await supabase
-        .from('card_checklist_items')
-        .delete()
-        .in('card_id', cardIdsToDelete);
-      if (checklistDelErr) throw checklistDelErr;
-
-      if (childIds.length > 0) {
-        const { error: childDelErr } = await supabase
-          .from('job_cards')
-          .delete()
-          .in('id', childIds)
-          .eq('aircraft_no', activeAircraft);
-        if (childDelErr) throw childDelErr;
-      }
-
-      const { error: cardDelErr } = await supabase
-        .from('job_cards')
-        .delete()
-        .eq('id', targetCard.id)
-        .eq('aircraft_no', activeAircraft);
-      if (cardDelErr) throw cardDelErr;
-
-      pushDeletedSnapshot({
-        id: `trash_${Date.now()}`,
-        deleted_at: new Date().toISOString(),
-        aircraft_no: activeAircraft,
-        kind: isParentCard ? 'parent_card' : 'child_card',
-        label: `[${targetCard.card_no}] ${targetCard.description}${
-          childCards.length > 0 ? ` (하위 ${childCards.length}개 포함)` : ''
-        }`,
-        card: targetCard,
-        parent_card_no: parentCardRecord?.card_no || '',
-        child_cards: childCards,
-        checklists_by_card_no: snapshotChecklistsByCardNo,
-      });
-
-      const removedIdSet = new Set(cardIdsToDelete);
-      setCards((prev) => prev.filter((c) => !removedIdSet.has(c.id)));
-      setSelectedCardIds((prev) => prev.filter((id) => !removedIdSet.has(id)));
-      setChecklists((prev) => {
-        const next = { ...prev };
-        for (const id of cardIdsToDelete) {
-          delete next[id];
-        }
-        return next;
-      });
-
-      if (removedIdSet.has(openDetailCardId)) {
-        setOpenDetailCardId(null);
-      }
-
-      await writeLog({
-        cardId: targetCard.id,
-        cardNo: targetCard.card_no,
-        actionType: 'STATUS',
-        detail: `${activeAircraft} ${isParentCard ? '상위카드' : '하위카드'} 삭제 (${
-          targetCard.card_no
-        }${childIds.length > 0 ? `, 하위카드 ${childIds.length}개 포함` : ''})`,
-        actor: targetCard.assignee || '현장작업자',
-      });
-
-      setNoticeMsg(
-        `[${targetCard.card_no}] ${isParentCard ? '상위카드' : '하위카드'}${
-          childIds.length > 0 ? ` 및 하위카드 ${childIds.length}개` : ''
-        }가 삭제되었습니다. (상단 [삭제 복구]에서 되돌릴 수 있습니다)`
-      );
-      closeDeleteModal();
     } catch (err) {
       console.error('삭제 처리 오류:', err);
       setErrorMsg(err.message || '삭제 중 오류가 발생했습니다.');
@@ -1242,7 +1122,7 @@ export default function App() {
     setNoticeMsg('');
 
     try {
-      // 0) 선택 삭제된 복수 카드 복구
+      // 1) 선택 삭제된 복수 카드 복구
       if (entry.kind === 'multi_cards') {
         const targetAc = entry.aircraft_no || activeAircraft;
         const oldCards = Array.isArray(entry.cards) ? entry.cards : [];
@@ -1321,7 +1201,7 @@ export default function App() {
           detail: `${targetAc} 선택 삭제 카드 복구 (${oldCards.length}건)`,
         });
       } else if (entry.kind === 'checklist') {
-        // 1) 세부항목 복구
+        // 2) 세부항목 복구
         const targetCard =
           cards.find((c) => c.id === entry.card_id) ||
           cards.find(
@@ -1351,108 +1231,8 @@ export default function App() {
           actionType: 'CHECKLIST',
           detail: `세부항목 복구: ${entry.item.title}`,
         });
-      } else {
-        // 2) 상위카드 또는 하위카드(+세부항목) 복구
-        const {
-          id: _oldCardId,
-          created_at: _oldCardCreated,
-          updated_at: _oldCardUpdated,
-          ...mainPayload
-        } = entry.card;
-
-        let resolvedParentId = null;
-        if (entry.kind === 'child_card') {
-          const parentInState =
-            cards.find((c) => c.id === entry.card.parent_id) ||
-            cards.find(
-              (c) =>
-                !c.parent_id &&
-                String(c.card_no || '').trim().toUpperCase() ===
-                  String(entry.parent_card_no || '').trim().toUpperCase()
-            );
-          resolvedParentId = parentInState ? parentInState.id : null;
-        }
-
-        const { data: restoredMain, error: mainErr } = await supabase
-          .from('job_cards')
-          .insert([
-            {
-              ...mainPayload,
-              aircraft_no: entry.aircraft_no || activeAircraft,
-              parent_id: entry.kind === 'child_card' ? resolvedParentId : null,
-            },
-          ])
-          .select()
-          .single();
-        if (mainErr) throw mainErr;
-
-        const restoredMapByCardNo = new Map();
-        restoredMapByCardNo.set(
-          String(restoredMain.card_no || '').trim().toUpperCase(),
-          restoredMain
-        );
-
-        // 하위카드들도 함께 복구
-        if (Array.isArray(entry.child_cards) && entry.child_cards.length > 0) {
-          for (const child of entry.child_cards) {
-            const {
-              id: _cId,
-              created_at: _cCreated,
-              updated_at: _cUpdated,
-              ...childPayload
-            } = child;
-
-            const { data: restoredChild, error: cErr } = await supabase
-              .from('job_cards')
-              .insert([
-                {
-                  ...childPayload,
-                  aircraft_no: entry.aircraft_no || activeAircraft,
-                  parent_id: restoredMain.id,
-                },
-              ])
-              .select()
-              .single();
-            if (cErr) throw cErr;
-
-            restoredMapByCardNo.set(
-              String(restoredChild.card_no || '').trim().toUpperCase(),
-              restoredChild
-            );
-          }
-        }
-
-        // 복구된 카드들의 세부항목도 다시 삽입
-        const checklistRowsToInsert = [];
-        const byCardNo = entry.checklists_by_card_no || {};
-        for (const [cardNoKey, items] of Object.entries(byCardNo)) {
-          const targetRestored = restoredMapByCardNo.get(cardNoKey);
-          if (!targetRestored || !Array.isArray(items)) continue;
-          for (const it of items) {
-            const { id: _itId, created_at: _itCreated, ...restItem } = it;
-            checklistRowsToInsert.push({
-              ...restItem,
-              card_id: targetRestored.id,
-            });
-          }
-        }
-
-        if (checklistRowsToInsert.length > 0) {
-          const { error: clErr } = await supabase
-            .from('card_checklist_items')
-            .insert(checklistRowsToInsert);
-          if (clErr) throw clErr;
-        }
-
-        await writeLog({
-          cardId: restoredMain.id,
-          cardNo: restoredMain.card_no,
-          actionType: 'STATUS',
-          detail: `삭제 항목 복구 (${restoredMain.card_no})`,
-        });
       }
 
-      // 복구 완료 후 휴지통 목록에서 제거
       setDeletedTrash((prev) => {
         const next = prev.filter((t) => t.id !== entry.id);
         saveJson(STORAGE_DELETED_TRASH_KEY, next);
@@ -2633,7 +2413,7 @@ export default function App() {
                   [{activeAircraft}] 최근 삭제 항목 복구 (최대 {MAX_TRASH_ITEMS}건)
                 </h3>
                 <p className="text-slate-500">
-                  실수로 삭제한 상위카드(하위·세부항목 포함), 하위카드, 세부항목을 다시 되돌립니다.
+                  실수로 삭제한 선택 카드(하위·세부항목 포함) 및 세부항목을 다시 되돌립니다.
                 </p>
               </div>
               <button
@@ -2659,13 +2439,7 @@ export default function App() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
-                          {entry.kind === 'checklist'
-                            ? '세부항목'
-                            : entry.kind === 'parent_card'
-                            ? '상위카드'
-                            : entry.kind === 'multi_cards'
-                            ? '선택 카드'
-                            : '하위카드'}
+                          {entry.kind === 'checklist' ? '세부항목' : '선택 카드'}
                         </span>
                         <span className="truncate font-bold text-slate-900">{entry.label}</span>
                       </div>
@@ -2843,11 +2617,7 @@ export default function App() {
               <span className="rounded bg-red-100 px-2 py-0.5 font-bold text-red-800">
                 {deleteModal.kind === 'checklist'
                   ? '세부항목'
-                  : deleteModal.kind === 'multi_card'
-                  ? `선택 카드 ${deleteModal.selectedCards.length}개`
-                  : deleteModal.isParent
-                  ? '상위카드'
-                  : '하위카드'}
+                  : `선택 카드 ${deleteModal.selectedCards.length}개`}
               </span>
             </div>
 
@@ -2859,7 +2629,7 @@ export default function App() {
                   선택한 세부항목 1개만 삭제됩니다. (삭제 후 상단 <strong>[삭제 복구]</strong>에서 되돌릴 수 있습니다.)
                 </p>
               </div>
-            ) : deleteModal.kind === 'multi_card' ? (
+            ) : (
               <div className="space-y-1.5 rounded-xl border border-red-200 bg-red-50 p-3 text-red-900">
                 <div className="font-bold">
                   선택된 카드 {deleteModal.selectedCards.length}개
@@ -2875,25 +2645,6 @@ export default function App() {
                 <p className="text-[11px] leading-relaxed">
                   선택한 카드 및 관련 세부항목 <strong>{deleteModal.checklistCount}건</strong>이 삭제됩니다. (상단{' '}
                   <strong>[삭제 복구]</strong>에서 되돌릴 수 있습니다.)
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-1 rounded-xl border border-red-200 bg-red-50 p-3 text-red-900">
-                <div className="font-bold">
-                  대상: [{deleteModal.card?.card_no}] {deleteModal.card?.description}
-                </div>
-                <p className="text-[11px] leading-relaxed">
-                  {deleteModal.isParent ? (
-                    <>
-                      상위카드를 삭제하면 연결된 <strong>하위카드 {deleteModal.childCount}개</strong>와
-                      관련 <strong>세부항목</strong>이 함께 삭제됩니다.
-                    </>
-                  ) : (
-                    <>
-                      하위카드를 삭제하면 해당 카드와 연결된 <strong>세부항목</strong>이 함께
-                      삭제됩니다.
-                    </>
-                  )}
                 </p>
               </div>
             )}
@@ -3328,14 +3079,6 @@ export default function App() {
                           </option>
                         ))}
                       </select>
-
-                      <button
-                        type="button"
-                        onClick={() => openDeleteCardModal(main)}
-                        className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
-                      >
-                        삭제
-                      </button>
                     </div>
                   </div>
 
@@ -3572,17 +3315,6 @@ export default function App() {
                                     </option>
                                   ))}
                                 </select>
-
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    openDeleteCardModal(child);
-                                  }}
-                                  className="rounded border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-100"
-                                >
-                                  삭제
-                                </button>
                               </div>
                             </div>
 

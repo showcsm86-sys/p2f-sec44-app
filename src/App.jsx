@@ -6,7 +6,7 @@ const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'QA대기', 'Closed'];
 const ZONE_OPTIONS = ['전체', 'Center Tank', 'Pressure Deck', 'Wheel Well'];
 const CARD_ZONE_OPTIONS = ['Center Tank', 'Pressure Deck', 'Wheel Well'];
 
-// 기본 담당자 명단 (필요 시 여기 이름을 추가/수정하세요)
+// 초기 기본 담당자 명단 (화면의 [담당자 관리]에서 추가/삭제 가능)
 const DEFAULT_ASSIGNEES = ['김철수', '이영희', '박민수', '정지훈', '현장작업자'];
 
 const HOLD_REASON_OPTIONS = [
@@ -170,6 +170,12 @@ function splitBulkLine(line) {
     return matches.map((v) => v.replace(/^"|"$/g, '').trim());
   }
   return line.split(',').map((v) => v.replace(/^"|"$/g, '').trim());
+}
+
+function sortCardsByOrder(a, b) {
+  const diff = (Number(a.sort_order) || 0) - (Number(b.sort_order) || 0);
+  if (diff !== 0) return diff;
+  return String(a.card_no || '').localeCompare(String(b.card_no || ''));
 }
 
 function addStatusHistory(card, nextStatus, info = {}) {
@@ -427,6 +433,7 @@ function buildGanttModel(mainCards, childrenByParent, checklists, isExpanded) {
 
 function AssigneeSelect({ value, onChange, options, className = '' }) {
   const [isCustom, setIsCustom] = useState(false);
+  const hasLegacyOrCustomValue = Boolean(value && !options.includes(value));
 
   if (isCustom) {
     return (
@@ -436,7 +443,7 @@ function AssigneeSelect({ value, onChange, options, className = '' }) {
           autoFocus
           value={value}
           onChange={(e) => onChange(e.target.value)}
-          placeholder="담당자 직접 입력"
+          placeholder="임시/예외 담당자 직접 입력"
           className={`min-w-0 flex-1 rounded border border-slate-300 bg-white px-2 py-1 ${className}`}
         />
         <button
@@ -465,6 +472,7 @@ function AssigneeSelect({ value, onChange, options, className = '' }) {
       className={`w-full rounded border border-slate-300 bg-white px-2 py-1 ${className}`}
     >
       <option value="">담당자 선택 (미지정)</option>
+      {hasLegacyOrCustomValue && <option value={value}>{value} (목록 외/기존)</option>}
       {options.map((name) => (
         <option key={name} value={name}>
           {name}
@@ -486,13 +494,16 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
   const isExpanded = useCallback((id) => expandedIds[id] !== false, [expandedIds]);
 
   const { mainCards, childrenByParent } = useMemo(() => {
-    const mains = cards.filter((c) => !c.parent_id);
+    const mains = cards.filter((c) => !c.parent_id).sort(sortCardsByOrder);
     const map = {};
     for (const c of cards) {
       if (c.parent_id) {
         if (!map[c.parent_id]) map[c.parent_id] = [];
         map[c.parent_id].push(c);
       }
+    }
+    for (const pid of Object.keys(map)) {
+      map[pid].sort(sortCardsByOrder);
     }
     return { mainCards: mains, childrenByParent: map };
   }, [cards]);
@@ -704,9 +715,11 @@ export default function App() {
   });
 
   const [savedAssignees, setSavedAssignees] = useState(() => {
-    const list = loadJson(STORAGE_ASSIGNEES_KEY, DEFAULT_ASSIGNEES);
-    return Array.isArray(list) && list.length > 0 ? list : DEFAULT_ASSIGNEES;
+    const list = loadJson(STORAGE_ASSIGNEES_KEY, null);
+    return Array.isArray(list) ? list : DEFAULT_ASSIGNEES;
   });
+  const [showAssigneeModal, setShowAssigneeModal] = useState(false);
+  const [newAssigneeInput, setNewAssigneeInput] = useState('');
 
   const [backups, setBackups] = useState(() => {
     const list = loadJson(STORAGE_BACKUP_KEY, []);
@@ -798,23 +811,35 @@ export default function App() {
   const [noticeMsg, setNoticeMsg] = useState('');
   const [newChecklistTitle, setNewChecklistTitle] = useState('');
 
-  const assigneeOptions = useMemo(() => {
-    const fromCards = cards.map((c) => String(c.assignee || '').trim()).filter(Boolean);
-    return Array.from(new Set([...savedAssignees, ...fromCards])).sort((a, b) =>
-      a.localeCompare(b, 'ko')
-    );
-  }, [savedAssignees, cards]);
+  const assigneeOptions = useMemo(
+    () => [...savedAssignees].sort((a, b) => a.localeCompare(b, 'ko')),
+    [savedAssignees]
+  );
 
-  const rememberAssignee = useCallback((name) => {
-    const trimmed = String(name || '').trim();
-    if (!trimmed) return;
-    setSavedAssignees((prev) => {
-      if (prev.includes(trimmed)) return prev;
-      const next = [...prev, trimmed];
-      saveJson(STORAGE_ASSIGNEES_KEY, next);
-      return next;
-    });
-  }, []);
+  const handleAddAssignee = (e) => {
+    e.preventDefault();
+    const name = newAssigneeInput.trim();
+    if (!name) return;
+    if (savedAssignees.includes(name)) {
+      setErrorMsg(`'${name}' 담당자는 이미 목록에 있습니다.`);
+      return;
+    }
+    const next = [...savedAssignees, name];
+    setSavedAssignees(next);
+    saveJson(STORAGE_ASSIGNEES_KEY, next);
+    setNewAssigneeInput('');
+    setErrorMsg('');
+    setNoticeMsg(`담당자 '${name}'이(가) 목록에 추가되었습니다.`);
+  };
+
+  const handleDeleteAssignee = (targetName) => {
+    const next = savedAssignees.filter((name) => name !== targetName);
+    setSavedAssignees(next);
+    saveJson(STORAGE_ASSIGNEES_KEY, next);
+    setNoticeMsg(
+      `'${targetName}' 담당자가 목록에서 삭제되었습니다. (기존 카드의 담당자 이력은 그대로 유지됩니다)`
+    );
+  };
 
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return undefined;
@@ -1451,6 +1476,77 @@ export default function App() {
     });
   }, [activeDetailCard]);
 
+  const { mainCards, childrenByParent } = useMemo(() => {
+    const mains = cards.filter((c) => !c.parent_id).sort(sortCardsByOrder);
+    const byParent = {};
+    for (const c of cards) {
+      if (c.parent_id) {
+        if (!byParent[c.parent_id]) byParent[c.parent_id] = [];
+        byParent[c.parent_id].push(c);
+      }
+    }
+    for (const pid of Object.keys(byParent)) {
+      byParent[pid].sort(sortCardsByOrder);
+    }
+    return { mainCards: mains, childrenByParent: byParent };
+  }, [cards]);
+
+  const handleMoveCardOrder = async (targetCard, direction) => {
+    if (!targetCard) return;
+    setErrorMsg('');
+
+    const siblings = targetCard.parent_id
+      ? childrenByParent[targetCard.parent_id] || []
+      : mainCards;
+
+    const currentIdx = siblings.findIndex((c) => c.id === targetCard.id);
+    if (currentIdx === -1) return;
+
+    const swapIdx = direction === 'up' ? currentIdx - 1 : currentIdx + 1;
+    if (swapIdx < 0 || swapIdx >= siblings.length) return;
+
+    const reordered = [...siblings];
+    const [moved] = reordered.splice(currentIdx, 1);
+    reordered.splice(swapIdx, 0, moved);
+
+    const updates = reordered.map((c, idx) => ({
+      id: c.id,
+      sort_order: idx + 1,
+    }));
+
+    const orderMap = new Map(updates.map((u) => [u.id, u.sort_order]));
+    setCards((prev) =>
+      prev.map((c) => (orderMap.has(c.id) ? { ...c, sort_order: orderMap.get(c.id) } : c))
+    );
+
+    const changed = updates.filter((u) => {
+      const orig = siblings.find((s) => s.id === u.id);
+      return (Number(orig?.sort_order) || 0) !== u.sort_order;
+    });
+
+    if (changed.length > 0) {
+      const results = await Promise.all(
+        changed.map((u) =>
+          supabase
+            .from('job_cards')
+            .update({ sort_order: u.sort_order, updated_at: new Date().toISOString() })
+            .eq('id', u.id)
+            .eq('aircraft_no', activeAircraft)
+        )
+      );
+      const firstErr = results.find((r) => r.error)?.error;
+      if (firstErr) {
+        setErrorMsg(firstErr.message || '카드 순서 저장 중 오류가 발생했습니다.');
+        await loadAircraftWorkspace(activeAircraft);
+        return;
+      }
+    }
+
+    setNoticeMsg(
+      `[${targetCard.card_no}] 순서가 ${direction === 'up' ? '위로' : '아래로'} 이동되었습니다.`
+    );
+  };
+
   const handleCreateNewCard = async (e) => {
     e.preventDefault();
     if (creatingCard) return;
@@ -1466,7 +1562,7 @@ export default function App() {
     setNoticeMsg('');
 
     try {
-      const nextOrder = cards.length + 1;
+      const nextOrder = Math.max(0, ...mainCards.map((c) => Number(c.sort_order) || 0)) + 1;
       const cleanAssignee = newCardForm.assignee.trim();
       const { data: inserted, error } = await supabase
         .from('job_cards')
@@ -1494,7 +1590,6 @@ export default function App() {
 
       if (error) throw error;
 
-      rememberAssignee(cleanAssignee);
       setCards((prev) => [...prev, inserted]);
       setNewCardForm(EMPTY_NEW_CARD);
       setShowNewCardForm(false);
@@ -1570,7 +1665,6 @@ export default function App() {
       return;
     }
 
-    rememberAssignee(cleanAssignee);
     setCards((prev) => prev.map((c) => (c.id === targetCard.id ? { ...c, ...payload } : c)));
 
     const changedTitleInfo =
@@ -1631,28 +1725,36 @@ export default function App() {
         cardMap.set(String(c.card_no || '').trim().toUpperCase(), c);
       }
 
+      // 8열 포맷: 카드번호 | 구분(마스터/하위/별도) | 상위카드 | Zone | STA | BL | Opr | 내용
       const parsedRows = rows.map((line) => {
         const cols = splitBulkLine(line);
         const card_no = (cols[0] || '').trim();
         const card_type = (cols[1] || '마스터').trim();
         const parent_card_no = (cols[2] || '').trim();
-
-        // 9열(작업내용 포함) vs 8열(기존 포맷) 자동 판별
-        const hasDescCol = cols.length >= 9 && CARD_ZONE_OPTIONS.includes((cols[4] || '').trim());
-        const custom_desc = hasDescCol ? (cols[3] || '').trim() : '';
-        const offset = hasDescCol ? 1 : 0;
-
-        const zoneRaw = (cols[3 + offset] || 'Center Tank').trim();
+        const zoneRaw = (cols[3] || 'Center Tank').trim();
         const zone = CARD_ZONE_OPTIONS.includes(zoneRaw) ? zoneRaw : 'Center Tank';
-        const sta = (cols[4 + offset] || '').trim();
-        const bl = (cols[5 + offset] || '').trim();
-        const opr = (cols[6 + offset] || '').trim();
-        const step_text = cols.slice(7 + offset).join(' | ').trim();
+        const sta = (cols[4] || '').trim();
+        const bl = (cols[5] || '').trim();
+        const opr = (cols[6] || '').trim();
+        const content = cols.slice(7).join(' | ').trim();
 
-        return { card_no, card_type, parent_card_no, custom_desc, zone, sta, bl, opr, step_text };
+        return { card_no, card_type, parent_card_no, zone, sta, bl, opr, content };
       });
 
-      let orderSeq = cards.length;
+      // Opr이 비어 있는 행의 내용 -> 해당 카드의 서브제목(description)으로 수집
+      const descByCardKey = new Map();
+      for (const r of parsedRows) {
+        if (r.card_no && !r.opr && r.content) {
+          descByCardKey.set(r.card_no.toUpperCase(), r.content);
+        }
+      }
+
+      let mainOrderSeq = Math.max(
+        0,
+        ...Array.from(cardMap.values())
+          .filter((c) => !c.parent_id)
+          .map((c) => Number(c.sort_order) || 0)
+      );
       let createdCardsCount = 0;
       let updatedCardsCount = 0;
 
@@ -1660,23 +1762,24 @@ export default function App() {
         if (!r.card_no || r.card_type === '하위') continue;
         const key = r.card_no.toUpperCase();
         const existing = cardMap.get(key);
+        const customDesc = descByCardKey.get(key) || '';
 
         if (!existing) {
-          orderSeq += 1;
+          mainOrderSeq += 1;
           const { data: created, error } = await supabase
             .from('job_cards')
             .insert([
               {
                 aircraft_no: activeAircraft,
                 parent_id: null,
-                wbs: String(orderSeq),
+                wbs: String(mainOrderSeq),
                 zone: r.zone,
                 sta: r.sta,
                 bl: r.bl,
                 assignee: '',
                 card_no: r.card_no,
                 description:
-                  r.custom_desc ||
+                  customDesc ||
                   (r.card_type === '별도'
                     ? `${r.card_no} (별도 작업카드)`
                     : `${r.card_no} 작업카드`),
@@ -1685,7 +1788,7 @@ export default function App() {
                 delay_sub: '해당없음',
                 next_ac_improve: false,
                 status_history: [],
-                sort_order: orderSeq,
+                sort_order: mainOrderSeq,
               },
             ])
             .select()
@@ -1699,8 +1802,8 @@ export default function App() {
           if (!existing.sta && r.sta) patch.sta = r.sta;
           if (!existing.bl && r.bl) patch.bl = r.bl;
           if (!existing.zone && r.zone) patch.zone = r.zone;
-          if (r.custom_desc && existing.description !== r.custom_desc) {
-            patch.description = r.custom_desc;
+          if (customDesc && existing.description !== customDesc) {
+            patch.description = customDesc;
           }
 
           if (Object.keys(patch).length > 0) {
@@ -1725,11 +1828,14 @@ export default function App() {
           ? cardMap.get(r.parent_card_no.toUpperCase())
           : null;
         const existingChild = cardMap.get(key);
+        const customDesc = descByCardKey.get(key) || '';
 
         if (!existingChild) {
-          const siblingCount = Array.from(cardMap.values()).filter(
-            (c) => c.parent_id === parentCard?.id
-          ).length;
+          const siblings = Array.from(cardMap.values()).filter(
+            (c) => c.parent_id === (parentCard?.id || null)
+          );
+          const nextChildOrder =
+            Math.max(0, ...siblings.map((c) => Number(c.sort_order) || 0)) + 1;
 
           const { data: createdChild, error } = await supabase
             .from('job_cards')
@@ -1737,15 +1843,15 @@ export default function App() {
               {
                 aircraft_no: activeAircraft,
                 parent_id: parentCard ? parentCard.id : null,
-                wbs: parentCard?.wbs ? `${parentCard.wbs}.${siblingCount + 1}` : null,
+                wbs: parentCard?.wbs ? `${parentCard.wbs}.${nextChildOrder}` : null,
                 zone: r.zone || parentCard?.zone || 'Center Tank',
                 sta: r.sta || parentCard?.sta || '',
                 bl: r.bl || parentCard?.bl || '',
                 assignee: '',
                 card_no: r.card_no,
-                description: r.custom_desc || `${r.card_no} 하위 작업카드`,
+                description: customDesc || `${r.card_no} 하위 작업카드`,
                 status: '대기',
-                sort_order: siblingCount + 1,
+                sort_order: nextChildOrder,
               },
             ])
             .select()
@@ -1759,8 +1865,8 @@ export default function App() {
           if (!existingChild.parent_id && parentCard) patch.parent_id = parentCard.id;
           if (!existingChild.sta && r.sta) patch.sta = r.sta;
           if (!existingChild.bl && r.bl) patch.bl = r.bl;
-          if (r.custom_desc && existingChild.description !== r.custom_desc) {
-            patch.description = r.custom_desc;
+          if (customDesc && existingChild.description !== customDesc) {
+            patch.description = customDesc;
           }
 
           if (Object.keys(patch).length > 0) {
@@ -1778,10 +1884,11 @@ export default function App() {
         }
       }
 
+      // Opr에 번호가 있는 행만 세부 체크리스트 항목으로 등록
       const targetCardIds = Array.from(
         new Set(
           parsedRows
-            .filter((r) => r.card_no && r.step_text)
+            .filter((r) => r.card_no && r.opr && r.content)
             .map((r) => cardMap.get(r.card_no.toUpperCase())?.id)
             .filter(Boolean)
         )
@@ -1810,11 +1917,11 @@ export default function App() {
       const orderByCard = {};
 
       for (const r of parsedRows) {
-        if (!r.card_no || !r.step_text) continue;
+        if (!r.card_no || !r.opr || !r.content) continue;
         const targetCard = cardMap.get(r.card_no.toUpperCase());
         if (!targetCard) continue;
 
-        const formattedTitle = r.opr ? `[Opr. ${r.opr}] ${r.step_text}` : r.step_text;
+        const formattedTitle = `[Opr. ${r.opr}] ${r.content}`;
         const titleSet = existingTitlesByCardId[targetCard.id] || new Set();
         if (titleSet.has(formattedTitle)) continue;
 
@@ -2020,7 +2127,8 @@ export default function App() {
     }
 
     setErrorMsg('');
-    const siblingCount = cards.filter((c) => c.parent_id === parentCard.id).length;
+    const siblings = cards.filter((c) => c.parent_id === parentCard.id);
+    const nextOrder = Math.max(0, ...siblings.map((c) => Number(c.sort_order) || 0)) + 1;
     const cleanAssignee = inlineChildForm.assignee.trim();
 
     const { data: inserted, error } = await supabase
@@ -2029,7 +2137,7 @@ export default function App() {
         {
           aircraft_no: activeAircraft,
           parent_id: parentCard.id,
-          wbs: parentCard.wbs ? `${parentCard.wbs}.${siblingCount + 1}` : null,
+          wbs: parentCard.wbs ? `${parentCard.wbs}.${nextOrder}` : null,
           zone: inlineChildForm.zone,
           sta: inlineChildForm.sta.trim(),
           bl: inlineChildForm.bl.trim(),
@@ -2037,7 +2145,7 @@ export default function App() {
           card_no: inlineChildForm.card_no.trim(),
           description: inlineChildForm.description.trim(),
           status: '대기',
-          sort_order: siblingCount + 1,
+          sort_order: nextOrder,
         },
       ])
       .select()
@@ -2048,7 +2156,6 @@ export default function App() {
       return;
     }
 
-    rememberAssignee(cleanAssignee);
     setCards((prev) => [...prev, inserted]);
 
     await writeLog({
@@ -2405,7 +2512,19 @@ export default function App() {
 
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="mb-1 block font-semibold text-slate-600">담당자</label>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="font-semibold text-slate-600">담당자</label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg('');
+                    setShowAssigneeModal(true);
+                  }}
+                  className="text-[11px] font-semibold text-blue-600 underline hover:text-blue-800"
+                >
+                  목록 관리
+                </button>
+              </div>
               <AssigneeSelect
                 key={targetCard.id}
                 value={editForm.assignee}
@@ -2536,18 +2655,6 @@ export default function App() {
     );
   };
 
-  const { mainCards, childrenByParent } = useMemo(() => {
-    const mains = cards.filter((c) => !c.parent_id);
-    const byParent = {};
-    for (const c of cards) {
-      if (c.parent_id) {
-        if (!byParent[c.parent_id]) byParent[c.parent_id] = [];
-        byParent[c.parent_id].push(c);
-      }
-    }
-    return { mainCards: mains, childrenByParent: byParent };
-  }, [cards]);
-
   const filteredMainCards = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return mainCards.filter((main) => {
@@ -2611,6 +2718,70 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
+      {/* 담당자 목록 관리 모달 */}
+      {showAssigneeModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <div className="w-full max-w-md space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">담당자 목록 관리</h3>
+                <p className="text-slate-500">
+                  퇴사자를 삭제해도 기존 카드에 기록된 담당자 이력은 유지됩니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAssigneeModal(false)}
+                className="rounded border border-slate-300 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-100"
+              >
+                닫기
+              </button>
+            </div>
+
+            <form onSubmit={handleAddAssignee} className="flex gap-1.5">
+              <input
+                type="text"
+                autoFocus
+                value={newAssigneeInput}
+                onChange={(e) => setNewAssigneeInput(e.target.value)}
+                placeholder="새 담당자 이름 입력"
+                className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+              />
+              <button
+                type="submit"
+                className="rounded-lg bg-blue-600 px-3.5 py-1.5 font-bold text-white hover:bg-blue-700"
+              >
+                + 추가
+              </button>
+            </form>
+
+            {assigneeOptions.length === 0 ? (
+              <div className="rounded-xl bg-slate-50 p-4 text-center text-slate-500">
+                등록된 담당자가 없습니다. 위 입력칸에서 추가해 주세요.
+              </div>
+            ) : (
+              <div className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
+                {assigneeOptions.map((name) => (
+                  <div
+                    key={name}
+                    className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2"
+                  >
+                    <span className="font-semibold text-slate-800">{name}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteAssignee(name)}
+                      className="rounded border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700 hover:bg-red-100"
+                    >
+                      삭제
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* 삭제된 항목 복구(Undo) 모달 */}
       {showTrashModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
@@ -2692,12 +2863,17 @@ export default function App() {
               </button>
             </div>
 
-            <p className="text-slate-500">
-              열 순서:{' '}
-              <code>
-                카드번호 | 구분(마스터/하위/별도) | 상위카드 | (선택: 작업내용) | Zone | STA | BL | Opr | 공정내용
-              </code>
-            </p>
+            <div className="space-y-1 text-slate-500">
+              <p>
+                열 순서:{' '}
+                <code>카드번호 | 구분(마스터/하위/별도) | 상위카드 | Zone | STA | BL | Opr | 내용</code>
+              </p>
+              <p className="text-[11px] text-indigo-700">
+                * <strong>Opr이 비어 있는 행</strong>의 내용은 해당 카드의{' '}
+                <strong>서브제목(작업 내용)</strong>으로 저장되며, <strong>Opr 번호가 있는 행</strong>은
+                체크리스트 항목으로 등록됩니다.
+              </p>
+            </div>
 
             <textarea
               rows={10}
@@ -3000,6 +3176,16 @@ export default function App() {
               </button>
               <button
                 type="button"
+                onClick={() => {
+                  setErrorMsg('');
+                  setShowAssigneeModal(true);
+                }}
+                className="rounded-lg border border-slate-300 bg-slate-50 px-3.5 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-100"
+              >
+                담당자 관리 ({assigneeOptions.length})
+              </button>
+              <button
+                type="button"
                 disabled={selectedCardIds.length === 0}
                 onClick={openSelectedCardsDeleteModal}
                 className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
@@ -3172,6 +3358,10 @@ export default function App() {
               const isMainSelected = selectedCardIds.includes(main.id);
               const mainHasNdt = hasCardNdt(main, checklists, kids);
 
+              const mainOrderIdx = mainCards.findIndex((c) => c.id === main.id);
+              const isFirstMain = mainOrderIdx <= 0;
+              const isLastMain = mainOrderIdx === mainCards.length - 1;
+
               const mainOwnDone = ownChecklist.filter((i) => i.is_done).length;
               const mainOwnPct = calcProgressPct(mainOwnDone, ownChecklist.length, main.status);
 
@@ -3247,6 +3437,27 @@ export default function App() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex items-center rounded-lg border border-slate-300 bg-slate-50">
+                        <button
+                          type="button"
+                          disabled={isFirstMain}
+                          onClick={() => handleMoveCardOrder(main, 'up')}
+                          title="위로 이동"
+                          className="px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-30"
+                        >
+                          ▲
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isLastMain}
+                          onClick={() => handleMoveCardOrder(main, 'down')}
+                          title="아래로 이동"
+                          className="border-l border-slate-300 px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-30"
+                        >
+                          ▼
+                        </button>
+                      </div>
+
                       <button
                         type="button"
                         onClick={() => handleToggleDetailDrawer(main.id)}
@@ -3434,7 +3645,7 @@ export default function App() {
 
                   {kids.length > 0 && expanded && (
                     <div className="mt-2 space-y-1.5 border-l-2 border-blue-200 pl-3">
-                      {kids.map((child) => {
+                      {kids.map((child, childIdx) => {
                         const items = checklists[child.id] || [];
                         const doneCount = items.filter((i) => i.is_done).length;
                         const childPct = calcProgressPct(doneCount, items.length, child.status);
@@ -3445,6 +3656,8 @@ export default function App() {
                         const childStatusDates = getStatusDateSummary(child);
                         const isChildSelected = selectedCardIds.includes(child.id);
                         const childHasNdt = hasCardNdt(child, checklists);
+                        const isFirstChild = childIdx === 0;
+                        const isLastChild = childIdx === kids.length - 1;
 
                         return (
                           <div
@@ -3503,7 +3716,28 @@ export default function App() {
                                 </div>
                               </div>
 
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <div className="flex items-center rounded border border-slate-300 bg-white">
+                                  <button
+                                    type="button"
+                                    disabled={isFirstChild}
+                                    onClick={() => handleMoveCardOrder(child, 'up')}
+                                    title="위로 이동"
+                                    className="px-1.5 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-30"
+                                  >
+                                    ▲
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isLastChild}
+                                    onClick={() => handleMoveCardOrder(child, 'down')}
+                                    title="아래로 이동"
+                                    className="border-l border-slate-300 px-1.5 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-30"
+                                  >
+                                    ▼
+                                  </button>
+                                </div>
+
                                 <button
                                   type="button"
                                   onClick={() => handleToggleDetailDrawer(child.id)}

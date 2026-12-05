@@ -98,6 +98,48 @@ function hasNdtKeyword(text = '') {
   return /\b(PT|HFEC|NDT)\b/.test(upper);
 }
 
+function parseChecklistTitle(rawTitle = '') {
+  const raw = String(rawTitle || '').trim();
+  const match = raw.match(/^\[?Opr\.?\s*([0-9A-Za-z-]+)\]?\s*(.*)$/i);
+  if (match) {
+    return {
+      oprNo: match[1],
+      body: (match[2] || '').trim() || raw,
+    };
+  }
+  return { oprNo: '', body: raw };
+}
+
+function getChecklistHighlightStyle(text = '') {
+  const upper = String(text || '').toUpperCase();
+  if (/\b(NDT|PT|HFEC)\b/.test(upper)) {
+    return {
+      rowClass: 'border-amber-200/90 bg-amber-50/45 hover:bg-amber-50/80',
+      badgeText: '검사',
+      badgeClass: 'bg-amber-100 text-amber-800 border border-amber-200',
+    };
+  }
+  if (/\b(HI-LOK|RIVET|BOLT|TORQUE)\b/.test(upper)) {
+    return {
+      rowClass: 'border-sky-200/80 bg-sky-50/35 hover:bg-sky-50/70',
+      badgeText: '체결',
+      badgeClass: 'bg-sky-100 text-sky-800 border border-sky-200',
+    };
+  }
+  if (/\b(TRIM|TRIMMING|PRIME|SEAL|FAY)\b/.test(upper)) {
+    return {
+      rowClass: 'border-emerald-200/80 bg-emerald-50/35 hover:bg-emerald-50/70',
+      badgeText: '가공/표면',
+      badgeClass: 'bg-emerald-100 text-emerald-800 border border-emerald-200',
+    };
+  }
+  return {
+    rowClass: 'border-slate-200/90 bg-white hover:bg-slate-50',
+    badgeText: '',
+    badgeClass: '',
+  };
+}
+
 function hasCardNdt(card, checklistsMap, childCards = []) {
   if (!card) return false;
   if (hasNdtKeyword(card.description)) return true;
@@ -779,7 +821,7 @@ export default function App() {
 
   const [deleteModal, setDeleteModal] = useState({
     open: false,
-    kind: 'multi_card', // 'checklist' | 'multi_card'
+    kind: 'multi_card',
     card: null,
     item: null,
     selectedCards: [],
@@ -2338,39 +2380,70 @@ export default function App() {
   };
 
   const renderChecklistRow = (targetCard, item) => {
+    const { oprNo, body } = parseChecklistTitle(item.title);
+    const highlight = getChecklistHighlightStyle(`${item.title} ${item.caution || ''}`);
     const isNdtItem = hasNdtKeyword(item.title) || hasNdtKeyword(item.caution);
+    const isDone = !!item.is_done;
 
     return (
       <div
         key={item.id}
-        className="flex flex-wrap items-center justify-between gap-2 py-0.5"
+        className={`group flex items-start justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+          isDone ? 'border-slate-200 bg-slate-50/90 opacity-65' : highlight.rowClass
+        }`}
       >
-        <label className="flex flex-wrap cursor-pointer items-center gap-1.5">
+        <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
           <input
             type="checkbox"
-            checked={!!item.is_done}
+            checked={isDone}
             onChange={() => handleToggleChecklistItem(targetCard, item)}
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer rounded border-slate-300"
           />
-          <span className={item.is_done ? 'line-through text-slate-400' : 'text-slate-800'}>
-            {item.title}
-          </span>
-          {isNdtItem && (
-            <span className="rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
-              ⚠️ NDT
-            </span>
-          )}
-          {item.caution && (
-            <span
-              title={item.caution}
-              className="max-w-[260px] truncate rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800"
-            >
-              ⚠️ {item.caution}
-            </span>
-          )}
+
+          <div className="min-w-0 flex-1 leading-snug">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {oprNo && (
+                <span className="inline-flex shrink-0 items-center rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700">
+                  Opr {oprNo}
+                </span>
+              )}
+
+              {highlight.badgeText && (
+                <span
+                  className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${highlight.badgeClass}`}
+                >
+                  {highlight.badgeText}
+                </span>
+              )}
+
+              {isNdtItem && (
+                <span className="inline-flex shrink-0 items-center rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                  ⚠️ NDT
+                </span>
+              )}
+
+              <span
+                className={`break-words ${
+                  isDone ? 'text-slate-400 line-through' : 'font-medium text-slate-800'
+                }`}
+              >
+                {body}
+              </span>
+
+              {item.caution && (
+                <span
+                  title={item.caution}
+                  className="max-w-[260px] truncate rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800"
+                >
+                  ⚠️ {item.caution}
+                </span>
+              )}
+            </div>
+          </div>
         </label>
 
-        <div className="flex items-center gap-1.5">
-          {item.is_done && item.completed_at && (
+        <div className="flex shrink-0 items-center gap-1.5">
+          {isDone && item.completed_at && (
             <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
               {checkedDateTime(item.completed_at)}
             </span>
@@ -2382,7 +2455,7 @@ export default function App() {
               e.stopPropagation();
               openDeleteChecklistModal(targetCard, item);
             }}
-            className="rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700 hover:bg-red-100"
+            className="rounded border border-rose-200 bg-rose-50/80 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 opacity-75 transition-opacity hover:bg-rose-100 group-hover:opacity-100"
           >
             삭제
           </button>
@@ -2869,7 +2942,7 @@ export default function App() {
                 <code>카드번호 | 구분(마스터/하위/별도) | 상위카드 | Zone | STA | BL | Opr | 내용</code>
               </p>
               <p className="text-[11px] text-indigo-700">
-                * <strong>Opr이 비어 있는 행</strong>의 내용은 해당 카드의{' '}
+                - <strong>Opr이 비어 있는 행</strong>의 내용은 해당 카드의{' '}
                 <strong>서브제목(작업 내용)</strong>으로 저장되며, <strong>Opr 번호가 있는 행</strong>은
                 체크리스트 항목으로 등록됩니다.
               </p>
@@ -3336,7 +3409,7 @@ export default function App() {
           </select>
         </section>
 
-        <div className="space-y-2">
+        <div className="space-y-2.5">
           {loading ? (
             <div className="rounded-xl bg-white p-8 text-center text-sm text-slate-500">
               {activeAircraft} 전용 창을 불러오는 중입니다...
@@ -3375,7 +3448,7 @@ export default function App() {
               return (
                 <div
                   key={main.id}
-                  className={`rounded-xl bg-white p-3 shadow-sm transition ${
+                  className={`rounded-xl border border-slate-200/90 bg-white p-3.5 shadow-sm transition ${
                     isDetailOpenHere ? 'ring-2 ring-blue-500/50' : ''
                   }`}
                 >
@@ -3632,7 +3705,7 @@ export default function App() {
                   )}
 
                   {ownChecklist.length > 0 && expanded && (
-                    <div className="mt-2 space-y-1 rounded-lg border border-emerald-100 bg-emerald-50/40 px-3 py-2 text-xs">
+                    <div className="mt-2.5 space-y-1.5 rounded-lg border border-emerald-100 bg-emerald-50/35 px-3 py-2 text-xs">
                       <div className="flex items-center justify-between text-[11px] font-bold text-emerald-800">
                         <span>
                           {main.card_no} 세부 체크리스트 ({mainOwnDone}/{ownChecklist.length})
@@ -3644,7 +3717,7 @@ export default function App() {
                   )}
 
                   {kids.length > 0 && expanded && (
-                    <div className="mt-2 space-y-1.5 border-l-2 border-blue-200 pl-3">
+                    <div className="mt-2.5 space-y-2 border-l-2 border-blue-200 pl-3">
                       {kids.map((child, childIdx) => {
                         const items = checklists[child.id] || [];
                         const doneCount = items.filter((i) => i.is_done).length;
@@ -3662,7 +3735,7 @@ export default function App() {
                         return (
                           <div
                             key={child.id}
-                            className={`rounded-lg px-2.5 py-2 text-xs ${
+                            className={`rounded-lg border border-slate-200/80 px-2.5 py-2 text-xs ${
                               isChildDetailOpen
                                 ? 'bg-blue-50/70 ring-1 ring-blue-300'
                                 : 'bg-slate-50'
@@ -3825,7 +3898,7 @@ export default function App() {
                             )}
 
                             {items.length > 0 && childExpanded && (
-                              <div className="mt-2 space-y-1 rounded border border-emerald-100 bg-white px-2.5 py-1.5 text-xs">
+                              <div className="mt-2 space-y-1.5 rounded border border-emerald-100 bg-white px-2.5 py-2 text-xs">
                                 {items.map((item) => renderChecklistRow(child, item))}
                               </div>
                             )}

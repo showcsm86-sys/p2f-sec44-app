@@ -6,6 +6,9 @@ const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'QA대기', 'Closed'];
 const ZONE_OPTIONS = ['전체', 'Center Tank', 'Pressure Deck', 'Wheel Well'];
 const CARD_ZONE_OPTIONS = ['Center Tank', 'Pressure Deck', 'Wheel Well'];
 
+// 기본 담당자 명단 (필요 시 여기 이름을 추가/수정하세요)
+const DEFAULT_ASSIGNEES = ['김철수', '이영희', '박민수', '정지훈', '현장작업자'];
+
 const HOLD_REASON_OPTIONS = [
   '자재/패스너 대기',
   '엔지니어링(NRC/EO)',
@@ -34,6 +37,7 @@ const DELAY_TAG_OPTIONS = [
 const STORAGE_AIRCRAFT_KEY = 'p2f_sec44_aircraft_list_v1';
 const STORAGE_BACKUP_KEY = 'p2f_sec44_aircraft_backups_v1';
 const STORAGE_DELETED_TRASH_KEY = 'p2f_sec44_deleted_trash_v1';
+const STORAGE_ASSIGNEES_KEY = 'p2f_sec44_assignees_v1';
 const GANTT_CHANNEL_NAME = 'p2f_sec44_gantt_sync_v1';
 const MAX_LOCAL_BACKUPS = 5;
 const MAX_TRASH_ITEMS = 10;
@@ -421,6 +425,56 @@ function buildGanttModel(mainCards, childrenByParent, checklists, isExpanded) {
   };
 }
 
+function AssigneeSelect({ value, onChange, options, className = '' }) {
+  const [isCustom, setIsCustom] = useState(false);
+
+  if (isCustom) {
+    return (
+      <div className="flex items-center gap-1">
+        <input
+          type="text"
+          autoFocus
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder="담당자 직접 입력"
+          className={`min-w-0 flex-1 rounded border border-slate-300 bg-white px-2 py-1 ${className}`}
+        />
+        <button
+          type="button"
+          onClick={() => setIsCustom(false)}
+          className="shrink-0 rounded border border-slate-300 bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-200"
+        >
+          목록
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <select
+      value={value || ''}
+      onChange={(e) => {
+        const nextVal = e.target.value;
+        if (nextVal === '__CUSTOM__') {
+          setIsCustom(true);
+          onChange('');
+        } else {
+          onChange(nextVal);
+        }
+      }}
+      className={`w-full rounded border border-slate-300 bg-white px-2 py-1 ${className}`}
+    >
+      <option value="">담당자 선택 (미지정)</option>
+      {options.map((name) => (
+        <option key={name} value={name}>
+          {name}
+        </option>
+      ))}
+      <option value="__CUSTOM__">+ 직접 입력...</option>
+    </select>
+  );
+}
+
 function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
   const [expandedIds, setExpandedIds] = useState({});
   const [pickedId, setPickedId] = useState(null);
@@ -649,6 +703,11 @@ export default function App() {
     return Array.isArray(list) && list.length > 0 ? list : DEFAULT_AIRCRAFTS;
   });
 
+  const [savedAssignees, setSavedAssignees] = useState(() => {
+    const list = loadJson(STORAGE_ASSIGNEES_KEY, DEFAULT_ASSIGNEES);
+    return Array.isArray(list) && list.length > 0 ? list : DEFAULT_ASSIGNEES;
+  });
+
   const [backups, setBackups] = useState(() => {
     const list = loadJson(STORAGE_BACKUP_KEY, []);
     return Array.isArray(list) ? list : [];
@@ -718,6 +777,8 @@ export default function App() {
   const [deletingTarget, setDeletingTarget] = useState(false);
 
   const [editForm, setEditForm] = useState({
+    card_no: '',
+    description: '',
     assignee: '',
     zone: 'Center Tank',
     sta: '',
@@ -736,6 +797,24 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
   const [newChecklistTitle, setNewChecklistTitle] = useState('');
+
+  const assigneeOptions = useMemo(() => {
+    const fromCards = cards.map((c) => String(c.assignee || '').trim()).filter(Boolean);
+    return Array.from(new Set([...savedAssignees, ...fromCards])).sort((a, b) =>
+      a.localeCompare(b, 'ko')
+    );
+  }, [savedAssignees, cards]);
+
+  const rememberAssignee = useCallback((name) => {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return;
+    setSavedAssignees((prev) => {
+      if (prev.includes(trimmed)) return prev;
+      const next = [...prev, trimmed];
+      saveJson(STORAGE_ASSIGNEES_KEY, next);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return undefined;
@@ -1356,6 +1435,8 @@ export default function App() {
   useEffect(() => {
     if (!activeDetailCard) return;
     setEditForm({
+      card_no: activeDetailCard.card_no || '',
+      description: activeDetailCard.description || '',
       assignee: activeDetailCard.assignee || '',
       zone: activeDetailCard.zone || 'Center Tank',
       sta: activeDetailCard.sta || '',
@@ -1386,6 +1467,7 @@ export default function App() {
 
     try {
       const nextOrder = cards.length + 1;
+      const cleanAssignee = newCardForm.assignee.trim();
       const { data: inserted, error } = await supabase
         .from('job_cards')
         .insert([
@@ -1396,7 +1478,7 @@ export default function App() {
             zone: newCardForm.zone,
             sta: newCardForm.sta.trim(),
             bl: newCardForm.bl.trim(),
-            assignee: newCardForm.assignee.trim(),
+            assignee: cleanAssignee,
             card_no: cardNo,
             description: desc,
             status: '대기',
@@ -1412,6 +1494,7 @@ export default function App() {
 
       if (error) throw error;
 
+      rememberAssignee(cleanAssignee);
       setCards((prev) => [...prev, inserted]);
       setNewCardForm(EMPTY_NEW_CARD);
       setShowNewCardForm(false);
@@ -1439,8 +1522,30 @@ export default function App() {
     setErrorMsg('');
     setNoticeMsg('');
 
+    const nextCardNo = editForm.card_no.trim();
+    const nextDescription = editForm.description.trim();
+    if (!nextCardNo || !nextDescription) {
+      setErrorMsg('카드번호(제목)와 작업 내용(서브제목)은 비워둘 수 없습니다.');
+      return;
+    }
+
+    const duplicateCard = cards.find(
+      (c) =>
+        c.id !== targetCard.id &&
+        String(c.card_no || '').trim().toUpperCase() === nextCardNo.toUpperCase()
+    );
+    if (duplicateCard) {
+      const proceed = window.confirm(
+        `현재 ${activeAircraft}에 동일한 카드번호 '${nextCardNo}'가 이미 존재합니다. 그래도 저장하시겠습니까?`
+      );
+      if (!proceed) return;
+    }
+
+    const cleanAssignee = editForm.assignee.trim();
     const payload = {
-      assignee: editForm.assignee.trim(),
+      card_no: nextCardNo,
+      description: nextDescription,
+      assignee: cleanAssignee,
       zone: editForm.zone,
       sta: editForm.sta.trim(),
       bl: editForm.bl.trim(),
@@ -1465,17 +1570,23 @@ export default function App() {
       return;
     }
 
+    rememberAssignee(cleanAssignee);
     setCards((prev) => prev.map((c) => (c.id === targetCard.id ? { ...c, ...payload } : c)));
+
+    const changedTitleInfo =
+      nextCardNo !== targetCard.card_no || nextDescription !== targetCard.description
+        ? `, 제목/내용 수정(${targetCard.card_no}→${nextCardNo})`
+        : '';
 
     await writeLog({
       cardId: targetCard.id,
-      cardNo: targetCard.card_no,
+      cardNo: nextCardNo,
       actionType: payload.delay_tag !== '없음' ? 'HOLD' : 'NOTE',
-      detail: `상세 저장 (담당:${payload.assignee || '-'}, 지연:${payload.delay_tag})`,
+      detail: `상세 저장 (담당:${payload.assignee || '-'}, 지연:${payload.delay_tag}${changedTitleInfo})`,
       actor: payload.assignee || '현장작업자',
     });
 
-    setNoticeMsg(`[${targetCard.card_no}] 상세 정보 및 작업일이 저장되었습니다.`);
+    setNoticeMsg(`[${nextCardNo}] 상세 정보 및 작업일이 저장되었습니다.`);
   };
 
   const handleQuickBulkSubmit = async (e) => {
@@ -1897,6 +2008,7 @@ export default function App() {
 
     setErrorMsg('');
     const siblingCount = cards.filter((c) => c.parent_id === parentCard.id).length;
+    const cleanAssignee = inlineChildForm.assignee.trim();
 
     const { data: inserted, error } = await supabase
       .from('job_cards')
@@ -1908,7 +2020,7 @@ export default function App() {
           zone: inlineChildForm.zone,
           sta: inlineChildForm.sta.trim(),
           bl: inlineChildForm.bl.trim(),
-          assignee: inlineChildForm.assignee.trim(),
+          assignee: cleanAssignee,
           card_no: inlineChildForm.card_no.trim(),
           description: inlineChildForm.description.trim(),
           status: '대기',
@@ -1923,6 +2035,7 @@ export default function App() {
       return;
     }
 
+    rememberAssignee(cleanAssignee);
     setCards((prev) => [...prev, inserted]);
 
     await writeLog({
@@ -1930,7 +2043,7 @@ export default function App() {
       cardNo: inserted.card_no,
       actionType: 'STATUS',
       detail: `하위 카드 생성 (상위: ${parentCard.card_no})`,
-      actor: inlineChildForm.assignee.trim() || '현장작업자',
+      actor: cleanAssignee || '현장작업자',
     });
 
     setAddingChildParentId(null);
@@ -2254,14 +2367,37 @@ export default function App() {
           onSubmit={(e) => handleSaveCardDetails(e, targetCard)}
           className="space-y-2 rounded-lg bg-white p-2.5"
         >
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 block font-semibold text-slate-600">카드번호 (제목)</label>
+              <input
+                type="text"
+                value={editForm.card_no}
+                onChange={(e) => setEditForm((p) => ({ ...p, card_no: e.target.value }))}
+                placeholder="카드번호 입력"
+                className="w-full rounded border border-slate-300 px-2 py-1 font-semibold"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="mb-1 block font-semibold text-slate-600">작업 내용 (서브제목)</label>
+              <input
+                type="text"
+                value={editForm.description}
+                onChange={(e) => setEditForm((p) => ({ ...p, description: e.target.value }))}
+                placeholder="작업 내용 / 설명 입력"
+                className="w-full rounded border border-slate-300 px-2 py-1"
+              />
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="mb-1 block font-semibold text-slate-600">담당자</label>
-              <input
-                type="text"
+              <AssigneeSelect
+                key={targetCard.id}
                 value={editForm.assignee}
-                onChange={(e) => setEditForm((p) => ({ ...p, assignee: e.target.value }))}
-                className="w-full rounded border border-slate-300 px-2 py-1"
+                onChange={(val) => setEditForm((p) => ({ ...p, assignee: val }))}
+                options={assigneeOptions}
               />
             </div>
             <div>
@@ -2939,12 +3075,11 @@ export default function App() {
                   placeholder="BL (예: LBL)"
                   className="rounded-lg border border-slate-300 bg-white px-3 py-2"
                 />
-                <input
-                  type="text"
+                <AssigneeSelect
                   value={newCardForm.assignee}
-                  onChange={(e) => setNewCardForm((p) => ({ ...p, assignee: e.target.value }))}
-                  placeholder="담당자"
-                  className="rounded-lg border border-slate-300 bg-white px-3 py-2"
+                  onChange={(val) => setNewCardForm((p) => ({ ...p, assignee: val }))}
+                  options={assigneeOptions}
+                  className="rounded-lg py-2"
                 />
               </div>
               <div className="flex justify-end gap-2">
@@ -3209,14 +3344,11 @@ export default function App() {
                           placeholder="BL (예: LBL)"
                           className="rounded border border-slate-300 bg-white px-2 py-1.5"
                         />
-                        <input
-                          type="text"
+                        <AssigneeSelect
                           value={inlineChildForm.assignee}
-                          onChange={(e) =>
-                            setInlineChildForm((p) => ({ ...p, assignee: e.target.value }))
-                          }
-                          placeholder="담당자"
-                          className="rounded border border-slate-300 bg-white px-2 py-1.5"
+                          onChange={(val) => setInlineChildForm((p) => ({ ...p, assignee: val }))}
+                          options={assigneeOptions}
+                          className="py-1.5"
                         />
                       </div>
                       <div className="flex justify-end gap-1.5">

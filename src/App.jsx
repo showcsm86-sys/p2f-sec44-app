@@ -178,7 +178,6 @@ function getWorkStageLabel(doneCount, totalCount, status) {
 function getStatusDateSummary(card) {
   const parts = [];
   if (card.actual_start) parts.push(`착수 ${shortDate(card.actual_start)}`);
-  if (card.hold_start) parts.push(`보류 ${shortDate(card.hold_start)}`);
   if (card.close_date) parts.push(`종료 ${shortDate(card.close_date)}`);
   return parts.join(' · ');
 }
@@ -198,11 +197,11 @@ function getDelayPeriodSummary(delayStart, delayEnd, cardStatus) {
 }
 
 function getCardStart(c) {
-  return c.actual_start || c.hold_start || c.close_date || '';
+  return c.actual_start || c.delay_start || c.hold_start || c.close_date || '';
 }
 
 function getCardEnd(c) {
-  return c.close_date || c.hold_start || c.actual_start || '';
+  return c.close_date || c.delay_end || c.delay_start || c.hold_start || c.actual_start || '';
 }
 
 function loadJson(key, fallback) {
@@ -624,7 +623,6 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          {/* 작업카드별 보기 */}
           <select
             value={cardFilter}
             onChange={(e) => setCardFilter(e.target.value)}
@@ -638,7 +636,6 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
             ))}
           </select>
 
-          {/* 작업상태별 보기 */}
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
@@ -652,7 +649,6 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
             ))}
           </select>
 
-          {/* Zone별 보기 */}
           <select
             value={zoneFilter}
             onChange={(e) => setZoneFilter(e.target.value)}
@@ -886,6 +882,11 @@ export default function App() {
   });
   const [newAircraftName, setNewAircraftName] = useState('');
 
+  // 호기 이름 변경 상태
+  const [showRenameAircraftBox, setShowRenameAircraftBox] = useState(false);
+  const [renameAircraftInput, setRenameAircraftInput] = useState('');
+  const [renamingAircraft, setRenamingAircraft] = useState(false);
+
   const [cards, setCards] = useState([]);
   const [checklists, setChecklists] = useState({});
   const [selectedCardIds, setSelectedCardIds] = useState([]);
@@ -976,7 +977,6 @@ export default function App() {
     delay_end: '',
     next_ac_improve: false,
     actual_start: '',
-    hold_start: '',
     close_date: '',
     note: '',
   });
@@ -1188,7 +1188,6 @@ export default function App() {
               delay_end: null,
               next_ac_improve: !!p.next_ac_improve,
               actual_start: null,
-              hold_start: null,
               close_date: null,
               note: `[${activeAircraft}에서 복사됨]`,
               status_history: [],
@@ -1224,7 +1223,6 @@ export default function App() {
               delay_end: null,
               next_ac_improve: !!ch.next_ac_improve,
               actual_start: null,
-              hold_start: null,
               close_date: null,
               note: `[${activeAircraft}에서 복사됨]`,
               status_history: [],
@@ -1748,6 +1746,78 @@ export default function App() {
     setNoticeMsg(`'${name}' 작업창이 추가되었습니다.`);
   };
 
+  const handleRenameAircraft = async (e) => {
+    e.preventDefault();
+    if (renamingAircraft) return;
+
+    const nextName = renameAircraftInput.trim();
+    if (!nextName) {
+      setErrorMsg('변경할 호기 이름을 입력해 주세요.');
+      return;
+    }
+    if (nextName === activeAircraft) {
+      setShowRenameAircraftBox(false);
+      return;
+    }
+    if (aircraftList.includes(nextName)) {
+      setErrorMsg(`'${nextName}' 호기창이 이미 존재합니다.`);
+      return;
+    }
+
+    setRenamingAircraft(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      const prevName = activeAircraft;
+
+      const { error: cardRenameErr } = await supabase
+        .from('job_cards')
+        .update({ aircraft_no: nextName, updated_at: new Date().toISOString() })
+        .eq('aircraft_no', prevName);
+      if (cardRenameErr) throw cardRenameErr;
+
+      try {
+        await supabase
+          .from('activity_logs')
+          .update({ aircraft_no: nextName })
+          .eq('aircraft_no', prevName);
+      } catch {
+        // 로그 업데이트 실패 시 무시
+      }
+
+      const updatedList = aircraftList.map((ac) => (ac === prevName ? nextName : ac));
+      setAircraftList(updatedList);
+      saveJson(STORAGE_AIRCRAFT_KEY, updatedList);
+
+      setBackups((prev) => {
+        const nextBackups = prev.map((b) =>
+          b.aircraft_no === prevName ? { ...b, aircraft_no: nextName } : b
+        );
+        saveJson(STORAGE_BACKUP_KEY, nextBackups);
+        return nextBackups;
+      });
+
+      setDeletedTrash((prev) => {
+        const nextTrash = prev.map((t) =>
+          t.aircraft_no === prevName ? { ...t, aircraft_no: nextName } : t
+        );
+        saveJson(STORAGE_DELETED_TRASH_KEY, nextTrash);
+        return nextTrash;
+      });
+
+      setActiveAircraft(nextName);
+      setRenameAircraftInput('');
+      setShowRenameAircraftBox(false);
+      setNoticeMsg(`'${prevName}' 호기창 이름이 '${nextName}'(으)로 변경되었습니다.`);
+    } catch (err) {
+      console.error('호기 이름 변경 오류:', err);
+      setErrorMsg(err.message || '호기 이름 변경 중 오류가 발생했습니다.');
+    } finally {
+      setRenamingAircraft(false);
+    }
+  };
+
   const handleDeleteAircraft = async (target) => {
     if (DEFAULT_AIRCRAFTS.includes(target)) return;
     if (!window.confirm(`'${target}' 작업창을 삭제하시겠습니까? 삭제 직전 백업이 자동 저장됩니다.`))
@@ -1814,6 +1884,7 @@ export default function App() {
     setSearchQuery('');
     setSelectedCardIds([]);
     setShowCopyAircraftModal(false);
+    setShowRenameAircraftBox(false);
     setOpenDetailCardId(null);
     setShowNewCardForm(false);
     setShowCdfModal(false);
@@ -1845,7 +1916,6 @@ export default function App() {
       delay_end: activeDetailCard.delay_end || '',
       next_ac_improve: !!activeDetailCard.next_ac_improve,
       actual_start: activeDetailCard.actual_start || '',
-      hold_start: activeDetailCard.hold_start || '',
       close_date: activeDetailCard.close_date || '',
       note: activeDetailCard.note || '',
     });
@@ -2152,7 +2222,6 @@ export default function App() {
       delay_end: editForm.delay_end || null,
       next_ac_improve: !!editForm.next_ac_improve,
       actual_start: editForm.actual_start || null,
-      hold_start: editForm.hold_start || null,
       close_date: editForm.close_date || null,
       note: editForm.note,
       updated_at: new Date().toISOString(),
@@ -2503,7 +2572,6 @@ export default function App() {
       ...(nextStatus === '진행중' ? { actual_start: card.actual_start || actionDate } : {}),
       ...(nextStatus === 'Hold'
         ? {
-            hold_start: card.hold_start || actionDate,
             delay_tag: reasonMeta.tag || card.delay_tag || '기타',
             delay_sub: reasonText || card.delay_sub || '해당없음',
           }
@@ -3145,23 +3213,14 @@ export default function App() {
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-1.5">
+          <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="mb-1 block text-[11px] font-semibold text-slate-600">착수일</label>
               <input
                 type="date"
                 value={editForm.actual_start}
                 onChange={(e) => setEditForm((p) => ({ ...p, actual_start: e.target.value }))}
-                className="w-full rounded border border-slate-300 px-1.5 py-1 text-[11px]"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-semibold text-slate-600">보류일</label>
-              <input
-                type="date"
-                value={editForm.hold_start}
-                onChange={(e) => setEditForm((p) => ({ ...p, hold_start: e.target.value }))}
-                className="w-full rounded border border-slate-300 px-1.5 py-1 text-[11px]"
+                className="w-full rounded border border-slate-300 px-2 py-1 text-[11px]"
               />
             </div>
             <div>
@@ -3170,7 +3229,7 @@ export default function App() {
                 type="date"
                 value={editForm.close_date}
                 onChange={(e) => setEditForm((p) => ({ ...p, close_date: e.target.value }))}
-                className="w-full rounded border border-slate-300 px-1.5 py-1 text-[11px]"
+                className="w-full rounded border border-slate-300 px-2 py-1 text-[11px]"
               />
             </div>
           </div>
@@ -3313,7 +3372,7 @@ export default function App() {
             </div>
 
             <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
-              · 착수일, 보류일, 종료일, 지연 이력 및 체크 완료 내역은 모두 초기화된 상태로 넘어갑니다.
+              · 착수일, 종료일, 지연 이력 및 체크 완료 내역은 모두 초기화된 상태로 넘어갑니다.
             </div>
 
             <div className="flex justify-end gap-2 pt-1">
@@ -3702,8 +3761,8 @@ export default function App() {
               </span>
             </div>
             <p className="text-slate-500">
-              입력한 사유 및 전환일은 지연 시작일·보류일과 연계되어 완료(Closed) 후 지연 원인 및
-              간트바 구간 분석에 활용됩니다.
+              입력한 사유 및 전환일은 지연 시작일과 연계되어 완료(Closed) 후 지연 원인 및 간트바
+              구간 분석에 활용됩니다.
             </p>
 
             <div className="grid grid-cols-2 gap-2">
@@ -3873,6 +3932,44 @@ export default function App() {
               );
             })}
 
+            <button
+              type="button"
+              onClick={() => {
+                setErrorMsg('');
+                setRenameAircraftInput(activeAircraft);
+                setShowRenameAircraftBox((prev) => !prev);
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold text-slate-700 hover:bg-slate-100"
+            >
+              이름 변경
+            </button>
+
+            {showRenameAircraftBox && (
+              <form onSubmit={handleRenameAircraft} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={renameAircraftInput}
+                  onChange={(e) => setRenameAircraftInput(e.target.value)}
+                  placeholder="새 호기 이름"
+                  className="w-28 rounded-lg border border-blue-300 bg-blue-50/40 px-2.5 py-1.5 text-sm font-semibold"
+                />
+                <button
+                  type="submit"
+                  disabled={renamingAircraft}
+                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {renamingAircraft ? '변경 중...' : '저장'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowRenameAircraftBox(false)}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-600 hover:bg-slate-100"
+                >
+                  취소
+                </button>
+              </form>
+            )}
+
             <form onSubmit={handleAddAircraft} className="flex items-center gap-1.5 pl-1">
               <input
                 type="text"
@@ -3921,7 +4018,7 @@ export default function App() {
             <div>
               <div className="text-sm font-bold">{activeAircraft} 작업카드 관리</div>
               <div className="text-xs text-slate-500">
-                메인 액션으로 카드·CDF·일괄등록을 처리하고, 기타 도구는{' '}
+                메인 액션으로 카드·CDF를 등록하고, 일괄등록·간트차트·담당자·복구는{' '}
                 <strong>보기/도구</strong>에서 열 수 있습니다.
               </div>
             </div>
@@ -3944,17 +4041,6 @@ export default function App() {
                 className="rounded-lg bg-rose-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-rose-700"
               >
                 + CDF 생성
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setErrorMsg('');
-                  setShowQuickBulkModal(true);
-                }}
-                className="rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
-              >
-                일괄등록
               </button>
 
               {selectedCardIds.length > 0 && (
@@ -3990,6 +4076,17 @@ export default function App() {
                   onMouseLeave={() => setShowToolsMenu(false)}
                   className="absolute right-0 top-11 z-30 w-52 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-xl"
                 >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowToolsMenu(false);
+                      setErrorMsg('');
+                      setShowQuickBulkModal(true);
+                    }}
+                    className="w-full rounded-lg px-3 py-2 text-left font-semibold text-indigo-700 hover:bg-indigo-50"
+                  >
+                    일괄등록
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -4165,8 +4262,8 @@ export default function App() {
             </div>
           ) : filteredMainCards.length === 0 ? (
             <div className="rounded-xl bg-white p-8 text-center text-sm text-slate-500">
-              {activeAircraft} 창에 표시할 카드가 없습니다. 위 <strong>+ 카드 추가</strong> 또는{' '}
-              <strong>일괄등록</strong> 버튼을 눌러보세요.
+              {activeAircraft} 창에 표시할 카드가 없습니다. 위 <strong>+ 카드 추가</strong> 버튼을
+              누르거나 <strong>보기/도구 &gt; 일괄등록</strong>을 이용해 보세요.
             </div>
           ) : (
             filteredMainCards.map((main) => {

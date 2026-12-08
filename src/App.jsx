@@ -1201,7 +1201,7 @@ export default function App() {
         oldToNewId.set(p.id, insertedP.id);
       }
 
-      for (const ch of [...level1Children, ...level2OrOrphanChildren]) {
+      for (const ch of [...level1Children, ...level2OrphanChildren]) {
         const mappedParentId = oldToNewId.get(ch.parent_id) || null;
         const { data: insertedC, error: cErr } = await supabase
           .from('job_cards')
@@ -1386,9 +1386,8 @@ export default function App() {
       if (allAircraftRows && allAircraftRows.length > 0) {
         const dbAircrafts = allAircraftRows.map((r) => r.aircraft_no);
         setAircraftList((prev) => {
-          const merged = Array.from(
-            new Set([...DEFAULT_AIRCRAFTS, ...prev, ...dbAircrafts].filter(Boolean))
-          );
+          const base = prev.length > 0 ? prev : DEFAULT_AIRCRAFTS;
+          const merged = Array.from(new Set([...base, ...dbAircrafts].filter(Boolean)));
           saveJson(STORAGE_AIRCRAFT_KEY, merged);
           return merged;
         });
@@ -1819,7 +1818,7 @@ export default function App() {
   };
 
   const handleDeleteAircraft = async (target) => {
-    if (DEFAULT_AIRCRAFTS.includes(target)) return;
+    if (aircraftList.length <= 1) return;
     if (!window.confirm(`'${target}' 작업창을 삭제하시겠습니까? 삭제 직전 백업이 자동 저장됩니다.`))
       return;
 
@@ -1862,7 +1861,7 @@ export default function App() {
       }
 
       const remaining = aircraftList.filter((ac) => ac !== target);
-      const finalList = remaining.length > 0 ? remaining : DEFAULT_AIRCRAFTS;
+      const finalList = remaining.length > 0 ? remaining : [target];
       setAircraftList(finalList);
       saveJson(STORAGE_AIRCRAFT_KEY, finalList);
 
@@ -3320,7 +3319,7 @@ export default function App() {
     );
   }
 
-  const canDeleteActiveAircraft = !DEFAULT_AIRCRAFTS.includes(activeAircraft);
+  const canDeleteActiveAircraft = aircraftList.length > 1;
   const trashForActiveAircraft = deletedTrash.filter(
     (t) => !t.aircraft_no || t.aircraft_no === activeAircraft
   );

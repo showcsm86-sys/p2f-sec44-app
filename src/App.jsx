@@ -17,14 +17,6 @@ const HOLD_REASON_OPTIONS = [
   '기타',
 ];
 
-const QA_REASON_OPTIONS = [
-  '도면/SRM 해석 확인',
-  '검사 기준/규격 문의',
-  '수정/재작업 확인',
-  '문서/로그 보완',
-  '기타',
-];
-
 const DELAY_TAG_OPTIONS = [
   '없음',
   '자재/패스너 대기',
@@ -191,6 +183,20 @@ function getStatusDateSummary(card) {
   return parts.join(' · ');
 }
 
+function getDelayPeriodSummary(delayStart, delayEnd, cardStatus) {
+  if (!delayStart && !delayEnd) return '미입력';
+  const s = delayStart || delayEnd;
+  const isHoldNow = cardStatus === 'Hold';
+  const e = isHoldNow ? todayStr() : delayEnd || todayStr();
+  const dayMs = 24 * 60 * 60 * 1000;
+  const sTs = new Date(`${s}T00:00:00`).getTime();
+  const eTs = new Date(`${e}T00:00:00`).getTime();
+  if (Number.isNaN(sTs) || Number.isNaN(eTs)) return '날짜 확인 필요';
+  if (eTs < sTs) return '종료일이 시작일보다 빠름';
+  const days = Math.round((eTs - sTs) / dayMs) + 1;
+  return `${days}일 (${isHoldNow || !delayEnd ? 'Hold 진행중' : '종료'})`;
+}
+
 function getCardStart(c) {
   return c.actual_start || c.hold_start || c.close_date || '';
 }
@@ -348,8 +354,8 @@ function getDelayReasons(card) {
       {
         id: 'legacy',
         status: card.status === 'QA대기' ? 'QA대기' : 'Hold',
-        start: card.hold_start || '',
-        end: card.close_date || '',
+        start: card.delay_start || card.hold_start || '',
+        end: card.delay_end || card.close_date || '',
         tag: card.delay_tag,
         reason: card.delay_sub && card.delay_sub !== '해당없음' ? card.delay_sub : '사유 미기재',
       },
@@ -966,6 +972,8 @@ export default function App() {
     bl: '',
     delay_tag: '없음',
     delay_sub: '해당없음',
+    delay_start: '',
+    delay_end: '',
     next_ac_improve: false,
     actual_start: '',
     hold_start: '',
@@ -977,7 +985,6 @@ export default function App() {
   const [deletingAircraft, setDeletingAircraft] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
-  const [newChecklistTitle, setNewChecklistTitle] = useState('');
 
   const assigneeOptions = useMemo(
     () => [...savedAssignees].sort((a, b) => a.localeCompare(b, 'ko')),
@@ -1177,6 +1184,8 @@ export default function App() {
               status: '대기',
               delay_tag: '없음',
               delay_sub: '해당없음',
+              delay_start: null,
+              delay_end: null,
               next_ac_improve: !!p.next_ac_improve,
               actual_start: null,
               hold_start: null,
@@ -1211,6 +1220,8 @@ export default function App() {
               status: '대기',
               delay_tag: '없음',
               delay_sub: '해당없음',
+              delay_start: null,
+              delay_end: null,
               next_ac_improve: !!ch.next_ac_improve,
               actual_start: null,
               hold_start: null,
@@ -1830,6 +1841,8 @@ export default function App() {
       bl: activeDetailCard.bl || '',
       delay_tag: activeDetailCard.delay_tag || '없음',
       delay_sub: activeDetailCard.delay_sub || '해당없음',
+      delay_start: activeDetailCard.delay_start || activeDetailCard.hold_start || '',
+      delay_end: activeDetailCard.delay_end || '',
       next_ac_improve: !!activeDetailCard.next_ac_improve,
       actual_start: activeDetailCard.actual_start || '',
       hold_start: activeDetailCard.hold_start || '',
@@ -2135,6 +2148,8 @@ export default function App() {
       bl: editForm.bl.trim(),
       delay_tag: editForm.delay_tag,
       delay_sub: editForm.delay_sub.trim() || '해당없음',
+      delay_start: editForm.delay_start || null,
+      delay_end: editForm.delay_end || null,
       next_ac_improve: !!editForm.next_ac_improve,
       actual_start: editForm.actual_start || null,
       hold_start: editForm.hold_start || null,
@@ -2461,27 +2476,35 @@ export default function App() {
       date: actionDate,
     });
 
+    const nextDelayStart =
+      nextStatus === 'Hold'
+        ? card.delay_start || card.hold_start || actionDate
+        : card.delay_start || null;
+
+    const nextDelayEnd =
+      nextStatus === 'Hold'
+        ? null
+        : card.status === 'Hold' && nextDelayStart && !card.delay_end
+        ? actionDate
+        : card.delay_end || null;
+
     const reasonText = (reasonMeta.reason || '').trim();
     const reasonLine =
-      nextStatus === 'Hold' || nextStatus === 'QA대기'
-        ? `[${nextStatus} · ${reasonMeta.tag || '기타'}] ${reasonText || '사유 미기재'} (${actionDate})`
+      nextStatus === 'Hold'
+        ? `[Hold · ${reasonMeta.tag || '기타'}] ${reasonText || '사유 미기재'} (${actionDate})`
         : '';
 
     const updates = {
       status: nextStatus,
       updated_at: new Date().toISOString(),
       status_history: nextHistory,
+      delay_start: nextDelayStart,
+      delay_end: nextDelayEnd,
       ...(nextStatus === '진행중' ? { actual_start: card.actual_start || actionDate } : {}),
       ...(nextStatus === 'Hold'
         ? {
             hold_start: card.hold_start || actionDate,
             delay_tag: reasonMeta.tag || card.delay_tag || '기타',
-            delay_sub: reasonText || card.delay_sub || '해당없음',
-          }
-        : {}),
-      ...(nextStatus === 'QA대기'
-        ? {
-            delay_tag: reasonMeta.tag || '도면/SRM 해석 확인',
             delay_sub: reasonText || card.delay_sub || '해당없음',
           }
         : {}),
@@ -2522,7 +2545,7 @@ export default function App() {
     await writeLog({
       cardId: card.id,
       cardNo: card.card_no,
-      actionType: nextStatus === 'Hold' || nextStatus === 'QA대기' ? 'HOLD' : 'STATUS',
+      actionType: nextStatus === 'Hold' ? 'HOLD' : 'STATUS',
       detail: `상태: ${card.status} → ${nextStatus}${
         reasonText ? ` (${reasonText})` : ''
       } (${actionDate})`,
@@ -2539,15 +2562,14 @@ export default function App() {
   };
 
   const handleStatusChange = async (card, nextStatus) => {
-    if (nextStatus === 'Hold' || nextStatus === 'QA대기') {
+    // Hold 전환 시에만 사유 입력 모달 표시
+    if (nextStatus === 'Hold') {
       setReasonModal({
         open: true,
         card,
-        nextStatus,
+        nextStatus: 'Hold',
         tag:
-          nextStatus === 'QA대기'
-            ? QA_REASON_OPTIONS[0]
-            : card.delay_tag && card.delay_tag !== '없음'
+          card.delay_tag && card.delay_tag !== '없음'
             ? card.delay_tag
             : HOLD_REASON_OPTIONS[0],
         reason: '',
@@ -2769,44 +2791,6 @@ export default function App() {
     setNoticeMsg(`[${targetCard.card_no}] 세부항목 '${title}'이 추가되었습니다.`);
   };
 
-  const handleAddChecklistItem = async (card) => {
-    const title = newChecklistTitle.trim();
-    if (!title) return;
-
-    const currentItems = checklists[card.id] || [];
-    const { data: inserted, error } = await supabase
-      .from('card_checklist_items')
-      .insert([
-        {
-          card_id: card.id,
-          title,
-          is_done: false,
-          sort_order: currentItems.length + 1,
-        },
-      ])
-      .select()
-      .single();
-
-    if (error) {
-      setErrorMsg(error.message);
-      return;
-    }
-
-    if (inserted) {
-      appendChecklistItemToState(card.id, inserted);
-    }
-
-    await writeLog({
-      cardId: card.id,
-      cardNo: card.card_no,
-      actionType: 'CHECKLIST',
-      detail: `체크리스트 추가: ${title}`,
-      actor: card.assignee || '현장작업자',
-    });
-
-    setNewChecklistTitle('');
-  };
-
   const handleToggleChecklistItem = async (card, item) => {
     const nextDone = !item.is_done;
     const nowIso = new Date().toISOString();
@@ -2936,6 +2920,7 @@ export default function App() {
     );
   };
 
+  // 상세 버튼 클릭 시 세부 체크리스트는 제외하고 상세 정보만 단독 표시
   const renderInlineDetailPanel = (targetCard) => {
     const items = checklists[targetCard.id] || [];
     const doneCount = items.filter((i) => i.is_done).length;
@@ -2943,20 +2928,22 @@ export default function App() {
     const stageLabel = getWorkStageLabel(doneCount, items.length, targetCard.status);
     const delays = getDelayReasons(targetCard);
     const linkedCdfs = getLinkedCdfCards(targetCard);
+    const delayPeriodText = getDelayPeriodSummary(
+      editForm.delay_start,
+      editForm.delay_end,
+      targetCard.status
+    );
 
     return (
       <div className="mt-2.5 space-y-3 rounded-xl border border-blue-200 bg-slate-50/90 p-3 text-xs">
         <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
           <div>
             <span className="font-bold text-blue-700">{targetCard.card_no}</span>{' '}
-            <span className="font-semibold text-slate-800">체크리스트 &amp; 상세정보</span>
+            <span className="font-semibold text-slate-800">상세정보</span>
           </div>
           <button
             type="button"
-            onClick={() => {
-              setNewChecklistTitle('');
-              setOpenDetailCardId(null);
-            }}
+            onClick={() => setOpenDetailCardId(null)}
             className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
           >
             접기 ▲
@@ -3012,34 +2999,6 @@ export default function App() {
             )}
           </div>
         )}
-
-        <div className="space-y-1.5 rounded-lg bg-white p-2.5">
-          <div className="font-semibold text-slate-700">
-            세부 체크리스트 ({doneCount}/{items.length})
-          </div>
-          {items.length === 0 ? (
-            <p className="text-[11px] text-slate-400">등록된 세부 체크 항목이 없습니다.</p>
-          ) : (
-            items.map((item) => renderChecklistRow(targetCard, item))
-          )}
-
-          <div className="flex gap-1.5 pt-1">
-            <input
-              type="text"
-              value={newChecklistTitle}
-              onChange={(e) => setNewChecklistTitle(e.target.value)}
-              placeholder="세부 체크 항목 추가"
-              className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1 text-xs"
-            />
-            <button
-              type="button"
-              onClick={() => handleAddChecklistItem(targetCard)}
-              className="rounded-lg bg-slate-800 px-3 py-1 text-xs font-semibold text-white"
-            >
-              추가
-            </button>
-          </div>
-        </div>
 
         <form
           onSubmit={(e) => handleSaveCardDetails(e, targetCard)}
@@ -3150,6 +3109,39 @@ export default function App() {
                 onChange={(e) => setEditForm((p) => ({ ...p, delay_sub: e.target.value }))}
                 className="w-full rounded border border-slate-300 px-2 py-1"
               />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                지연 시작일
+              </label>
+              <input
+                type="date"
+                value={editForm.delay_start}
+                onChange={(e) => setEditForm((p) => ({ ...p, delay_start: e.target.value }))}
+                className="w-full rounded border border-slate-300 px-2 py-1 text-[11px]"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                지연 종료일
+              </label>
+              <input
+                type="date"
+                value={editForm.delay_end}
+                onChange={(e) => setEditForm((p) => ({ ...p, delay_end: e.target.value }))}
+                className="w-full rounded border border-slate-300 px-2 py-1 text-[11px]"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                지연기간 (상태: {targetCard.status})
+              </label>
+              <div className="flex min-h-[26px] items-center rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900">
+                {delayPeriodText}
+              </div>
             </div>
           </div>
 
@@ -3694,7 +3686,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Hold / QA대기 전환 시 사유 입력 모달 */}
+      {/* Hold 전환 시 사유 입력 모달 */}
       {reasonModal.open && reasonModal.card && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <form
@@ -3703,14 +3695,15 @@ export default function App() {
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-slate-900">
-                [{reasonModal.card.card_no}] {reasonModal.nextStatus} 사유 입력
+                [{reasonModal.card.card_no}] Hold 사유 입력
               </h3>
               <span className="rounded bg-amber-100 px-2 py-0.5 font-bold text-amber-800">
-                {reasonModal.nextStatus}
+                Hold
               </span>
             </div>
             <p className="text-slate-500">
-              입력한 사유는 완료(Closed) 후 지연 원인 파악 및 간트바 구간 분석에 활용됩니다.
+              입력한 사유 및 전환일은 지연 시작일·보류일과 연계되어 완료(Closed) 후 지연 원인 및
+              간트바 구간 분석에 활용됩니다.
             </p>
 
             <div className="grid grid-cols-2 gap-2">
@@ -3721,10 +3714,7 @@ export default function App() {
                   onChange={(e) => setReasonModal((prev) => ({ ...prev, tag: e.target.value }))}
                   className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
                 >
-                  {(reasonModal.nextStatus === 'QA대기'
-                    ? QA_REASON_OPTIONS
-                    : HOLD_REASON_OPTIONS
-                  ).map((opt) => (
+                  {HOLD_REASON_OPTIONS.map((opt) => (
                     <option key={opt} value={opt}>
                       {opt}
                     </option>
@@ -3732,7 +3722,7 @@ export default function App() {
                 </select>
               </div>
               <div>
-                <label className="mb-1 block font-semibold text-slate-700">전환일</label>
+                <label className="mb-1 block font-semibold text-slate-700">전환일 (지연 시작일)</label>
                 <input
                   type="date"
                   value={reasonModal.date}
@@ -3749,11 +3739,7 @@ export default function App() {
                 autoFocus
                 value={reasonModal.reason}
                 onChange={(e) => setReasonModal((prev) => ({ ...prev, reason: e.target.value }))}
-                placeholder={
-                  reasonModal.nextStatus === 'QA대기'
-                    ? '예: SRM 51-20 체결 기준 QA 문의'
-                    : '예: Hi-Lok 칼라 자재 수급 대기'
-                }
+                placeholder="예: Hi-Lok 칼라 자재 수급 대기"
                 className="w-full rounded-lg border border-slate-300 px-3 py-2"
               />
             </div>
@@ -3770,7 +3756,7 @@ export default function App() {
                 type="submit"
                 className="rounded-lg bg-blue-600 px-4 py-1.5 font-bold text-white hover:bg-blue-700"
               >
-                사유 저장 및 상태 변경
+                사유 저장 및 Hold 전환
               </button>
             </div>
           </form>
@@ -3941,7 +3927,6 @@ export default function App() {
             </div>
 
             <div className="relative flex flex-wrap items-center gap-2">
-              {/* 메인 액션: 카드추가, CDF생성, 일괄등록 */}
               <button
                 type="button"
                 onClick={() => {
@@ -3972,7 +3957,6 @@ export default function App() {
                 일괄등록
               </button>
 
-              {/* 선택 시에만 나타나는 다른 호기로 넘기기 & 선택 삭제 */}
               {selectedCardIds.length > 0 && (
                 <>
                   <button
@@ -3993,7 +3977,6 @@ export default function App() {
                 </>
               )}
 
-              {/* 보기/도구 메뉴: 간트차트 열기, 담당자 관리, 삭제 복구 */}
               <button
                 type="button"
                 onClick={() => setShowToolsMenu((prev) => !prev)}
@@ -4281,7 +4264,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* 메인카드 우측: [상세·체크] + [상태 셀렉트] + [+ 추가 / 순서] 메뉴 */}
                     <div className="relative flex items-center gap-1.5">
                       <button
                         type="button"
@@ -4292,7 +4274,7 @@ export default function App() {
                             : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                         }`}
                       >
-                        {isDetailOpenHere ? '닫기' : '상세·체크'}
+                        {isDetailOpenHere ? '닫기' : '상세'}
                       </button>
 
                       <select
@@ -4607,7 +4589,6 @@ export default function App() {
                                 </div>
                               </div>
 
-                              {/* 하위카드 우측: [상세] + [상태 셀렉트] + [⋯] 메뉴 */}
                               <div className="relative flex items-center gap-1.5">
                                 <button
                                   type="button"

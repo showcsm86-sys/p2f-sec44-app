@@ -98,6 +98,23 @@ function hasNdtKeyword(text = '') {
   return /\b(PT|HFEC|NDT)\b/.test(upper);
 }
 
+// CDF 카드 여부 판별 (기존 DB 스키마 호환: wbs가 'CDF'로 시작하거나 card_no가 CDF로 시작하는 경우 포함)
+function isCdfCard(card) {
+  if (!card) return false;
+  const wbs = String(card.wbs || '').trim().toUpperCase();
+  const no = String(card.card_no || '').trim().toUpperCase();
+  return wbs === 'CDF' || wbs.startsWith('CDF:') || no.startsWith('CDF');
+}
+
+function getCdfBadgeLabel(card) {
+  if (!card) return 'CDF';
+  const wbs = String(card.wbs || '').trim();
+  if (wbs.toUpperCase().startsWith('CDF:')) {
+    return wbs.slice(4).trim() || card.card_no;
+  }
+  return card.card_no || 'CDF';
+}
+
 function parseChecklistTitle(rawTitle = '') {
   const raw = String(rawTitle || '').trim();
   const match = raw.match(/^\[?Opr\.?\s*([0-9A-Za-z-]+)\]?\s*(.*)$/i);
@@ -648,6 +665,11 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
                         )}
                         {isChild && <span className="text-sky-400">└</span>}
                         <span className="truncate font-bold text-white">{card.card_no}</span>
+                        {isCdfCard(card) && (
+                          <span className="rounded bg-rose-900/80 px-1.5 py-0.5 text-[10px] font-bold text-rose-200">
+                            CDF
+                          </span>
+                        )}
                         <span className="rounded bg-[#2f2f2f] px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
                           {pct}%
                         </span>
@@ -789,6 +811,23 @@ export default function App() {
   const [showNewCardForm, setShowNewCardForm] = useState(false);
   const [newCardForm, setNewCardForm] = useState(EMPTY_NEW_CARD);
   const [creatingCard, setCreatingCard] = useState(false);
+
+  // CDF 생성 모달 상태
+  const [showCdfModal, setShowCdfModal] = useState(false);
+  const [cdfParentId, setCdfParentId] = useState('');
+  const [cdfNoInput, setCdfNoInput] = useState('');
+  const [cdfDescInput, setCdfDescInput] = useState('');
+  const [cdfAssigneeInput, setCdfAssigneeInput] = useState('');
+  const [creatingCdf, setCreatingCdf] = useState(false);
+
+  // Op. 970 / 미종결 CDF·R카드 확인 모달 상태
+  const [closeGuardModal, setCloseGuardModal] = useState({
+    open: false,
+    card: null,
+    nextStatus: 'Closed',
+    unclosedItems: [],
+    cdfNumbers: [],
+  });
 
   const [expandedParentIds, setExpandedParentIds] = useState({});
   const [expandedChildIds, setExpandedChildIds] = useState({});
@@ -1489,6 +1528,7 @@ export default function App() {
     setSelectedCardIds([]);
     setOpenDetailCardId(null);
     setShowNewCardForm(false);
+    setShowCdfModal(false);
     setAddingChildParentId(null);
     setAddingItemCardId(null);
     loadAircraftWorkspace(activeAircraft);
@@ -1532,6 +1572,137 @@ export default function App() {
     }
     return { mainCards: mains, childrenByParent: byParent };
   }, [cards]);
+
+  // 특정 카드에 연결된 하위 CDF 카드 목록 (직속 하위카드 중 CDF)
+  const getLinkedCdfCards = useCallback(
+    (card) => {
+      if (!card) return [];
+      const kids = childrenByParent[card.id] || [];
+      return kids.filter((k) => isCdfCard(k));
+    },
+    [childrenByParent]
+  );
+
+  // Op. 970 종결 시 미종결 하위 CDF / R카드 확인
+  const getUnclosedDescendants = useCallback(
+    (card) => {
+      if (!card) return [];
+      const directKids = childrenByParent[card.id] || [];
+      const result = [];
+      for (const kid of directKids) {
+        if (kid.status !== 'Closed') {
+          result.push(kid);
+        }
+        const grandKids = childrenByParent[kid.id] || [];
+        for (const gk of grandKids) {
+          if (gk.status !== 'Closed') {
+            result.push(gk);
+          }
+        }
+      }
+      return result;
+    },
+    [childrenByParent]
+  );
+
+  // CDF 생성 모달 열기
+  const openCdfCreationModal = (preselectedParentId = '') => {
+    const fallbackParent = preselectedParentId || mainCards[0]?.id || '';
+    setCdfParentId(fallbackParent);
+    setCdfNoInput('');
+    setCdfDescInput('');
+    setCdfAssigneeInput('');
+    setErrorMsg('');
+    setShowCdfModal(true);
+  };
+
+  // CDF 생성 실행 (원본 카드 아래 하위 카드로 CDF 카드 생성 → 원본 카드에 CDF 표기 자동 반영)
+  const handleCreateCdfCard = async (e) => {
+    e.preventDefault();
+    if (creatingCdf) return;
+    if (!cdfParentId) {
+      setErrorMsg('연계할 원본 카드를 선택해 주세요.');
+      return;
+    }
+    const cleanCdfNo = cdfNoInput.trim();
+    const cleanDesc = cdfDescInput.trim();
+    if (!cleanCdfNo || !cleanDesc) {
+      setErrorMsg('CDF 번호와 작업/이슈 내용을 입력해 주세요.');
+      return;
+    }
+
+    const parentCard = cards.find((c) => c.id === cdfParentId);
+    if (!parentCard) {
+      setErrorMsg('선택한 원본 카드를 찾을 수 없습니다.');
+      return;
+    }
+
+    setCreatingCdf(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      const siblings = cards.filter((c) => c.parent_id === parentCard.id);
+      const nextOrder = Math.max(0, ...siblings.map((c) => Number(c.sort_order) || 0)) + 1;
+      const cleanAssignee = cdfAssigneeInput.trim();
+
+      const { data: inserted, error } = await supabase
+        .from('job_cards')
+        .insert([
+          {
+            aircraft_no: activeAircraft,
+            parent_id: parentCard.id,
+            wbs: `CDF:${cleanCdfNo}`,
+            zone: parentCard.zone || 'Center Tank',
+            sta: parentCard.sta || '',
+            bl: parentCard.bl || '',
+            assignee: cleanAssignee,
+            card_no: cleanCdfNo,
+            description: cleanDesc,
+            status: '진행중',
+            delay_tag: '엔지니어링(NRC/EO)',
+            delay_sub: cleanCdfNo,
+            next_ac_improve: false,
+            actual_start: todayStr(),
+            status_history: [
+              {
+                status: '진행중',
+                start: todayStr(),
+                end: todayStr(),
+                tag: '엔지니어링(NRC/EO)',
+                reason: `${cleanCdfNo} 발행`,
+              },
+            ],
+            sort_order: nextOrder,
+          },
+        ])
+        .select()
+        .single();
+
+      if (error) throw error;
+
+      setCards((prev) => [...prev, inserted]);
+      setExpandedParentIds((prev) => ({ ...prev, [parentCard.id]: true }));
+      setShowCdfModal(false);
+
+      await writeLog({
+        cardId: inserted.id,
+        cardNo: inserted.card_no,
+        actionType: 'STATUS',
+        detail: `CDF 생성 (${cleanCdfNo}) — 연계 원본: ${parentCard.card_no}`,
+        actor: cleanAssignee || '현장작업자',
+      });
+
+      setNoticeMsg(
+        `[${parentCard.card_no}] 카드에 CDF '${cleanCdfNo}'가 표기되고 하위 CDF 카드가 생성되었습니다.`
+      );
+    } catch (err) {
+      console.error('CDF 카드 생성 오류:', err);
+      setErrorMsg(err.message || 'CDF 카드 생성 중 오류가 발생했습니다.');
+    } finally {
+      setCreatingCdf(false);
+    }
+  };
 
   const handleMoveCardOrder = async (targetCard, direction) => {
     if (!targetCard) return;
@@ -1783,7 +1954,6 @@ export default function App() {
         return { card_no, card_type, parent_card_no, zone, sta, bl, opr, content };
       });
 
-      // Opr이 비어 있는 행의 내용 -> 해당 카드의 서브제목(description)으로 수집
       const descByCardKey = new Map();
       for (const r of parsedRows) {
         if (r.card_no && !r.opr && r.content) {
@@ -1926,7 +2096,6 @@ export default function App() {
         }
       }
 
-      // Opr에 번호가 있는 행만 세부 체크리스트 항목으로 등록
       const targetCardIds = Array.from(
         new Set(
           parsedRows
@@ -2112,6 +2281,24 @@ export default function App() {
       return;
     }
 
+    // Op. 970 / 종결(Closed) 시 미종결 하위 CDF·R카드 또는 연결 CDF 번호 점검
+    if (nextStatus === 'Closed') {
+      const unclosed = getUnclosedDescendants(card);
+      const linkedCdfs = getLinkedCdfCards(card);
+      const cdfNums = linkedCdfs.map((c) => getCdfBadgeLabel(c)).filter(Boolean);
+
+      if (unclosed.length > 0 || cdfNums.length > 0) {
+        setCloseGuardModal({
+          open: true,
+          card,
+          nextStatus,
+          unclosedItems: unclosed,
+          cdfNumbers: cdfNums,
+        });
+        return;
+      }
+    }
+
     await applyStatusUpdate(card, nextStatus);
   };
 
@@ -2123,20 +2310,24 @@ export default function App() {
     await applyStatusUpdate(card, nextStatus, { tag, reason, date });
   };
 
-  const handleToggleInlineChildForm = (parentCard) => {
+  const handleToggleInlineChildForm = (parentCard, suggestedCardNo = '') => {
     setErrorMsg('');
     setAddingItemCardId(null);
-    if (addingChildParentId === parentCard.id) {
+    if (!suggestedCardNo && addingChildParentId === parentCard.id) {
       setAddingChildParentId(null);
       return;
     }
     const existingCount = cards.filter((c) => c.parent_id === parentCard.id).length;
-    const suggestedNo = `${parentCard.card_no}${existingCount + 1}`;
+    const defaultNo =
+      suggestedCardNo ||
+      (isCdfCard(parentCard)
+        ? `${String(parentCard.card_no).replace(/^CDF[-:]?\s*/i, '')}-R0${existingCount + 1}`
+        : `${parentCard.card_no}${existingCount + 1}`);
     setAddingChildParentId(parentCard.id);
     setExpandedParentIds((prev) => ({ ...prev, [parentCard.id]: true }));
     setInlineChildForm({
       ...EMPTY_CHILD,
-      card_no: suggestedNo,
+      card_no: defaultNo,
       zone: parentCard.zone || 'Center Tank',
       sta: parentCard.sta || '',
       bl: parentCard.bl || '',
@@ -2172,6 +2363,7 @@ export default function App() {
     const siblings = cards.filter((c) => c.parent_id === parentCard.id);
     const nextOrder = Math.max(0, ...siblings.map((c) => Number(c.sort_order) || 0)) + 1;
     const cleanAssignee = inlineChildForm.assignee.trim();
+    const cleanNo = inlineChildForm.card_no.trim();
 
     const { data: inserted, error } = await supabase
       .from('job_cards')
@@ -2179,12 +2371,16 @@ export default function App() {
         {
           aircraft_no: activeAircraft,
           parent_id: parentCard.id,
-          wbs: parentCard.wbs ? `${parentCard.wbs}.${nextOrder}` : null,
+          wbs: isCdfCard(parentCard)
+            ? `R:${parentCard.card_no}`
+            : parentCard.wbs
+            ? `${parentCard.wbs}.${nextOrder}`
+            : null,
           zone: inlineChildForm.zone,
           sta: inlineChildForm.sta.trim(),
           bl: inlineChildForm.bl.trim(),
           assignee: cleanAssignee,
-          card_no: inlineChildForm.card_no.trim(),
+          card_no: cleanNo,
           description: inlineChildForm.description.trim(),
           status: '대기',
           sort_order: nextOrder,
@@ -2204,7 +2400,9 @@ export default function App() {
       cardId: inserted.id,
       cardNo: inserted.card_no,
       actionType: 'STATUS',
-      detail: `하위 카드 생성 (상위: ${parentCard.card_no})`,
+      detail: isCdfCard(parentCard)
+        ? `CDF(${parentCard.card_no}) 연계 하위 R카드 생성: ${inserted.card_no}`
+        : `하위 카드 생성 (상위: ${parentCard.card_no})`,
       actor: cleanAssignee || '현장작업자',
     });
 
@@ -2470,6 +2668,7 @@ export default function App() {
     const pct = calcProgressPct(doneCount, items.length, targetCard.status);
     const stageLabel = getWorkStageLabel(doneCount, items.length, targetCard.status);
     const delays = getDelayReasons(targetCard);
+    const linkedCdfs = getLinkedCdfCards(targetCard);
 
     return (
       <div className="mt-2.5 space-y-3 rounded-xl border border-blue-200 bg-slate-50/90 p-3 text-xs">
@@ -2489,6 +2688,18 @@ export default function App() {
             접기 ▲
           </button>
         </div>
+
+        {linkedCdfs.length > 0 && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50/80 p-2.5">
+            <div className="font-bold text-rose-900">
+              연계 CDF &amp; Op. 970 참고 번호 ({linkedCdfs.length}건)
+            </div>
+            <div className="mt-1 text-[11px] text-rose-800">
+              Op. 970 기입용 CDF 번호:{' '}
+              <strong>{linkedCdfs.map((c) => getCdfBadgeLabel(c)).join(' ; ')}</strong>
+            </div>
+          </div>
+        )}
 
         <div className="rounded-lg border border-blue-100 bg-white p-2.5">
           <div className="flex items-center justify-between font-bold text-slate-800">
@@ -2791,6 +3002,167 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
+      {/* CDF 생성 모달 */}
+      {showCdfModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <form
+            onSubmit={handleCreateCdfCard}
+            className="w-full max-w-md space-y-3 rounded-2xl border border-rose-200 bg-white p-5 text-xs shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">[{activeAircraft}] CDF 생성</h3>
+                <p className="text-slate-500">
+                  연계 원본 카드에 <strong>CDF</strong> 표기가 생기고, 그 아래 <strong>하위 CDF 카드</strong>가 생성됩니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={creatingCdf}
+                onClick={() => setShowCdfModal(false)}
+                className="rounded border border-slate-300 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-100"
+              >
+                닫기
+              </button>
+            </div>
+
+            <div>
+              <label className="mb-1 block font-semibold text-slate-700">연계할 원본 카드</label>
+              <select
+                value={cdfParentId}
+                onChange={(e) => setCdfParentId(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
+              >
+                {mainCards.map((mc) => (
+                  <option key={mc.id} value={mc.id}>
+                    {mc.card_no} — {mc.description}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block font-semibold text-slate-700">CDF 번호</label>
+              <input
+                type="text"
+                autoFocus
+                value={cdfNoInput}
+                onChange={(e) => setCdfNoInput(e.target.value)}
+                placeholder="예: CDF-26045"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block font-semibold text-slate-700">CDF 내용 / 이슈 요약</label>
+              <textarea
+                rows={2}
+                value={cdfDescInput}
+                onChange={(e) => setCdfDescInput(e.target.value)}
+                placeholder="예: 프레임 간섭 발생에 따른 CDF 발행 및 R01 연계 확인"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block font-semibold text-slate-700">담당자</label>
+              <AssigneeSelect
+                value={cdfAssigneeInput}
+                onChange={setCdfAssigneeInput}
+                options={assigneeOptions}
+                className="rounded-lg py-1.5"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={creatingCdf}
+                onClick={() => setShowCdfModal(false)}
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 font-bold text-slate-700 hover:bg-slate-100"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                disabled={creatingCdf}
+                className="rounded-lg bg-rose-600 px-4 py-1.5 font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {creatingCdf ? '생성 중...' : 'CDF 하위 카드 생성'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Op. 970 / 미종결 CDF·R카드 확인 모달 */}
+      {closeGuardModal.open && closeGuardModal.card && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <div className="w-full max-w-md space-y-3 rounded-2xl border border-amber-300 bg-white p-5 text-xs shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900">
+                [{closeGuardModal.card.card_no}] Op. 970 / Closed 종결 확인
+              </h3>
+              <span className="rounded bg-amber-100 px-2 py-0.5 font-bold text-amber-900">
+                Op. 970 점검
+              </span>
+            </div>
+
+            {closeGuardModal.cdfNumbers.length > 0 && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-900">
+                <div className="font-bold">Op. 970 CDF 번호 기입 참고</div>
+                <div className="mt-0.5 font-mono font-semibold">
+                  {closeGuardModal.cdfNumbers.join(' ; ')}
+                </div>
+              </div>
+            )}
+
+            {closeGuardModal.unclosedItems.length > 0 ? (
+              <div className="space-y-1 rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-950">
+                <div className="font-bold">
+                  아직 Closed 되지 않은 하위 CDF / R카드가 {closeGuardModal.unclosedItems.length}건 있습니다:
+                </div>
+                <div className="max-h-32 overflow-y-auto space-y-0.5 pt-1">
+                  {closeGuardModal.unclosedItems.map((item) => (
+                    <div key={item.id}>
+                      · <strong>{item.card_no}</strong> ({item.status}) — {item.description}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 font-semibold text-emerald-900">
+                하위 CDF / R카드는 모두 Closed 상태입니다.
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  setCloseGuardModal((prev) => ({ ...prev, open: false, card: null }))
+                }
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 font-bold text-slate-700 hover:bg-slate-100"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const target = closeGuardModal.card;
+                  const targetStatus = closeGuardModal.nextStatus;
+                  setCloseGuardModal((prev) => ({ ...prev, open: false, card: null }));
+                  await applyStatusUpdate(target, targetStatus);
+                }}
+                className="rounded-lg bg-emerald-600 px-4 py-1.5 font-bold text-white hover:bg-emerald-700"
+              >
+                확인 후 Closed 변경
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 담당자 목록 관리 모달 */}
       {showAssigneeModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
@@ -3216,7 +3588,8 @@ export default function App() {
             <div>
               <div className="text-sm font-bold">{activeAircraft} 작업카드 관리</div>
               <div className="text-xs text-slate-500">
-                새 카드를 직접 추가하거나 <strong>일괄등록</strong>으로 카드와 공정을 한 번에 등록할 수 있습니다.
+                새 카드를 직접 추가하거나 <strong>+ CDF 생성</strong>으로 하위 CDF 카드를 만들고, CDF 카드에서{' '}
+                <strong>+ 하위카드(R01)</strong>를 붙일 수 있습니다.
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -3229,6 +3602,13 @@ export default function App() {
                 className="rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700"
               >
                 {showNewCardForm ? '카드 추가 폼 닫기' : '+ 카드 추가'}
+              </button>
+              <button
+                type="button"
+                onClick={() => openCdfCreationModal('')}
+                className="rounded-lg bg-rose-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-rose-700"
+              >
+                + CDF 생성
               </button>
               <button
                 type="button"
@@ -3422,6 +3802,7 @@ export default function App() {
           ) : (
             filteredMainCards.map((main) => {
               const kids = childrenByParent[main.id] || [];
+              const linkedCdfs = getLinkedCdfCards(main);
               const ownChecklist = checklists[main.id] || [];
               const hasNestedItems = kids.length > 0 || ownChecklist.length > 0;
               const expanded = isParentExpanded(main.id);
@@ -3474,6 +3855,11 @@ export default function App() {
                       <div className="min-w-[220px] flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-bold text-slate-900">{main.card_no}</span>
+                          {linkedCdfs.length > 0 && (
+                            <span className="rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
+                              CDF ({linkedCdfs.map((c) => getCdfBadgeLabel(c)).join(', ')})
+                            </span>
+                          )}
                           <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-bold text-blue-800">
                             공정률 {groupPct}%
                           </span>
@@ -3545,6 +3931,14 @@ export default function App() {
 
                       <button
                         type="button"
+                        onClick={() => openCdfCreationModal(main.id)}
+                        className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                      >
+                        + CDF 생성
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => handleToggleInlineChildForm(main)}
                         className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
                           isAddingChildHere
@@ -3598,7 +3992,7 @@ export default function App() {
                           onChange={(e) =>
                             setInlineChildForm((p) => ({ ...p, card_no: e.target.value }))
                           }
-                          placeholder="하위 카드번호 (예: ...-SM1)"
+                          placeholder="하위 카드번호 (예: ...-SM1 또는 ...-R01)"
                           className="rounded border border-slate-300 bg-white px-2.5 py-1.5"
                         />
                         <input
@@ -3726,19 +4120,26 @@ export default function App() {
                         const childExpanded = isChildExpanded(child.id);
                         const isChildDetailOpen = openDetailCardId === child.id;
                         const isAddingChildItemHere = addingItemCardId === child.id;
+                        const isAddingRUnderCdfHere = addingChildParentId === child.id;
                         const childStatusDates = getStatusDateSummary(child);
                         const isChildSelected = selectedCardIds.includes(child.id);
                         const childHasNdt = hasCardNdt(child, checklists);
+                        const childIsCdf = isCdfCard(child);
+                        const childRSubCards = childrenByParent[child.id] || [];
                         const isFirstChild = childIdx === 0;
                         const isLastChild = childIdx === kids.length - 1;
 
                         return (
                           <div
                             key={child.id}
-                            className={`rounded-lg border border-slate-200/80 px-2.5 py-2 text-xs ${
+                            className={`rounded-lg border px-2.5 py-2 text-xs ${
+                              childIsCdf
+                                ? 'border-rose-200/90 bg-rose-50/45'
+                                : 'border-slate-200/80 bg-slate-50'
+                            } ${
                               isChildDetailOpen
                                 ? 'bg-blue-50/70 ring-1 ring-blue-300'
-                                : 'bg-slate-50'
+                                : ''
                             }`}
                           >
                             <div className="flex flex-wrap items-start justify-between gap-2">
@@ -3750,19 +4151,29 @@ export default function App() {
                                   className="mt-0.5 h-3.5 w-3.5 cursor-pointer rounded border-slate-300"
                                   title="하위 카드 선택"
                                 />
-                                {items.length > 0 && (
+                                {(items.length > 0 || childRSubCards.length > 0) && (
                                   <button
                                     type="button"
                                     onClick={() => toggleExpandChild(child.id)}
                                     className="mt-0.5 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
-                                    title={childExpanded ? '세부항목 접기' : '세부항목 펼치기'}
+                                    title={childExpanded ? '세부항목/연계 접기' : '세부항목/연계 펼치기'}
                                   >
-                                    {childExpanded ? '▼' : '▶'} {items.length}
+                                    {childExpanded ? '▼' : '▶'} {items.length + childRSubCards.length}
                                   </button>
                                 )}
                                 <div>
                                   <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-800">
+                                    {childIsCdf && (
+                                      <span className="rounded border border-rose-300 bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
+                                        CDF
+                                      </span>
+                                    )}
                                     <span>{child.card_no}</span>
+                                    {childRSubCards.length > 0 && (
+                                      <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                                        R카드 {childRSubCards.length}건
+                                      </span>
+                                    )}
                                     <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-800">
                                       {childPct}%
                                     </span>
@@ -3823,6 +4234,20 @@ export default function App() {
                                   {isChildDetailOpen ? '상세 닫기 ▲' : '상세 열기 ▼'}
                                 </button>
 
+                                {childIsCdf && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleInlineChildForm(child)}
+                                    className={`rounded px-2 py-1 text-[11px] font-semibold transition ${
+                                      isAddingRUnderCdfHere
+                                        ? 'bg-slate-200 text-slate-800'
+                                        : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                                    }`}
+                                  >
+                                    {isAddingRUnderCdfHere ? '닫기' : '+ 하위카드(R01)'}
+                                  </button>
+                                )}
+
                                 <button
                                   type="button"
                                   onClick={() => handleToggleInlineItemForm(child)}
@@ -3858,6 +4283,93 @@ export default function App() {
                             </div>
 
                             {isChildDetailOpen && renderInlineDetailPanel(child)}
+
+                            {isAddingRUnderCdfHere && (
+                              <form
+                                onSubmit={(e) => handleCreateInlineChildCard(e, child)}
+                                className="mt-2 space-y-2 rounded-lg border border-indigo-200 bg-indigo-50/70 p-2.5 text-xs"
+                              >
+                                <div className="font-bold text-indigo-900">
+                                  CDF [{child.card_no}] 연계 하위 R카드(R01/R02) 등록
+                                </div>
+                                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                                  <input
+                                    type="text"
+                                    value={inlineChildForm.card_no}
+                                    onChange={(e) =>
+                                      setInlineChildForm((p) => ({ ...p, card_no: e.target.value }))
+                                    }
+                                    placeholder="R카드 번호 (예: ...-R01)"
+                                    className="rounded border border-slate-300 bg-white px-2.5 py-1.5"
+                                  />
+                                  <input
+                                    type="text"
+                                    value={inlineChildForm.description}
+                                    onChange={(e) =>
+                                      setInlineChildForm((p) => ({ ...p, description: e.target.value }))
+                                    }
+                                    placeholder="R카드 작업 내용"
+                                    className="rounded border border-slate-300 bg-white px-2.5 py-1.5 sm:col-span-2"
+                                  />
+                                </div>
+                                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                                  <select
+                                    value={inlineChildForm.zone}
+                                    onChange={(e) =>
+                                      setInlineChildForm((p) => ({ ...p, zone: e.target.value }))
+                                    }
+                                    className="rounded border border-slate-300 bg-white px-2 py-1.5"
+                                  >
+                                    {CARD_ZONE_OPTIONS.map((z) => (
+                                      <option key={z} value={z}>
+                                        {z}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <input
+                                    type="text"
+                                    value={inlineChildForm.sta}
+                                    onChange={(e) =>
+                                      setInlineChildForm((p) => ({ ...p, sta: e.target.value }))
+                                    }
+                                    placeholder="STA"
+                                    className="rounded border border-slate-300 bg-white px-2 py-1.5"
+                                  />
+                                  <input
+                                    type="text"
+                                    value={inlineChildForm.bl}
+                                    onChange={(e) =>
+                                      setInlineChildForm((p) => ({ ...p, bl: e.target.value }))
+                                    }
+                                    placeholder="BL"
+                                    className="rounded border border-slate-300 bg-white px-2 py-1.5"
+                                  />
+                                  <AssigneeSelect
+                                    value={inlineChildForm.assignee}
+                                    onChange={(val) =>
+                                      setInlineChildForm((p) => ({ ...p, assignee: val }))
+                                    }
+                                    options={assigneeOptions}
+                                    className="py-1.5"
+                                  />
+                                </div>
+                                <div className="flex justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setAddingChildParentId(null)}
+                                    className="rounded border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-700"
+                                  >
+                                    취소
+                                  </button>
+                                  <button
+                                    type="submit"
+                                    className="rounded bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700"
+                                  >
+                                    R카드 등록
+                                  </button>
+                                </div>
+                              </form>
+                            )}
 
                             {isAddingChildItemHere && (
                               <form
@@ -3900,6 +4412,81 @@ export default function App() {
                             {items.length > 0 && childExpanded && (
                               <div className="mt-2 space-y-1.5 rounded border border-emerald-100 bg-white px-2.5 py-2 text-xs">
                                 {items.map((item) => renderChecklistRow(child, item))}
+                              </div>
+                            )}
+
+                            {childRSubCards.length > 0 && childExpanded && (
+                              <div className="mt-2 space-y-1.5 border-l-2 border-indigo-200 pl-2.5">
+                                {childRSubCards.map((rCard) => {
+                                  const rItems = checklists[rCard.id] || [];
+                                  const rDone = rItems.filter((i) => i.is_done).length;
+                                  const rPct = calcProgressPct(rDone, rItems.length, rCard.status);
+                                  const isRDetailOpen = openDetailCardId === rCard.id;
+                                  const isRSelected = selectedCardIds.includes(rCard.id);
+
+                                  return (
+                                    <div
+                                      key={rCard.id}
+                                      className="rounded border border-indigo-200/80 bg-white px-2.5 py-2 text-xs"
+                                    >
+                                      <div className="flex flex-wrap items-start justify-between gap-2">
+                                        <div className="flex items-start gap-1.5">
+                                          <input
+                                            type="checkbox"
+                                            checked={isRSelected}
+                                            onChange={() => toggleSelectCard(rCard.id)}
+                                            className="mt-0.5 h-3.5 w-3.5 cursor-pointer rounded border-slate-300"
+                                            title="R카드 선택"
+                                          />
+                                          <div>
+                                            <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-800">
+                                              <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                                                R카드
+                                              </span>
+                                              <span>{rCard.card_no}</span>
+                                              <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-800">
+                                                {rPct}%
+                                              </span>
+                                            </div>
+                                            <div className="text-slate-500">{rCard.description}</div>
+                                            {rCard.assignee && (
+                                              <div className="mt-0.5 text-[11px] text-slate-600">
+                                                담당: {rCard.assignee}
+                                              </div>
+                                            )}
+                                          </div>
+                                        </div>
+
+                                        <div className="flex items-center gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => handleToggleDetailDrawer(rCard.id)}
+                                            className={`rounded px-2 py-1 text-[11px] font-semibold ${
+                                              isRDetailOpen
+                                                ? 'bg-blue-600 text-white'
+                                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                                            }`}
+                                          >
+                                            {isRDetailOpen ? '상세 닫기 ▲' : '상세 열기 ▼'}
+                                          </button>
+                                          <select
+                                            value={rCard.status}
+                                            onChange={(e) => handleStatusChange(rCard, e.target.value)}
+                                            className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                                          >
+                                            {STATUS_OPTIONS.map((st) => (
+                                              <option key={st} value={st}>
+                                                {st}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </div>
+                                      </div>
+
+                                      {isRDetailOpen && renderInlineDetailPanel(rCard)}
+                                    </div>
+                                  );
+                                })}
                               </div>
                             )}
                           </div>

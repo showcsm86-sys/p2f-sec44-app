@@ -98,7 +98,6 @@ function hasNdtKeyword(text = '') {
   return /\b(PT|HFEC|NDT)\b/.test(upper);
 }
 
-// CDF 카드 여부 판별 (기존 DB 스키마 호환: wbs가 'CDF'로 시작하거나 card_no가 CDF로 시작하는 경우 포함)
 function isCdfCard(card) {
   if (!card) return false;
   const wbs = String(card.wbs || '').trim().toUpperCase();
@@ -808,6 +807,11 @@ export default function App() {
   const [checklists, setChecklists] = useState({});
   const [selectedCardIds, setSelectedCardIds] = useState([]);
 
+  // 상단 [보기/도구] 및 카드별 [+ 추가 / 순서 / ⋯] 메뉴 상태
+  const [showToolsMenu, setShowToolsMenu] = useState(false);
+  const [openMainMenuCardId, setOpenMainMenuCardId] = useState(null);
+  const [openSubMenuCardId, setOpenSubMenuCardId] = useState(null);
+
   const [showNewCardForm, setShowNewCardForm] = useState(false);
   const [newCardForm, setNewCardForm] = useState(EMPTY_NEW_CARD);
   const [creatingCard, setCreatingCard] = useState(false);
@@ -1264,7 +1268,7 @@ export default function App() {
         });
 
         setNoticeMsg(
-          `선택한 카드 ${chosenCards.length}개가 삭제되었습니다. (상단 [삭제 복구]에서 되돌릴 수 있습니다)`
+          `선택한 카드 ${chosenCards.length}개가 삭제되었습니다. (보기/도구 > 삭제 복구에서 되돌릴 수 있습니다)`
         );
         closeDeleteModal();
         return;
@@ -1305,7 +1309,7 @@ export default function App() {
         });
 
         setNoticeMsg(
-          `[${targetCard.card_no}] 세부항목 '${targetItem.title}'이 삭제되었습니다. (상단 [삭제 복구]에서 되돌릴 수 있습니다)`
+          `[${targetCard.card_no}] 세부항목 '${targetItem.title}'이 삭제되었습니다. (보기/도구 > 삭제 복구에서 되돌릴 수 있습니다)`
         );
         closeDeleteModal();
       }
@@ -1529,6 +1533,9 @@ export default function App() {
     setOpenDetailCardId(null);
     setShowNewCardForm(false);
     setShowCdfModal(false);
+    setShowToolsMenu(false);
+    setOpenMainMenuCardId(null);
+    setOpenSubMenuCardId(null);
     setAddingChildParentId(null);
     setAddingItemCardId(null);
     loadAircraftWorkspace(activeAircraft);
@@ -1573,7 +1580,6 @@ export default function App() {
     return { mainCards: mains, childrenByParent: byParent };
   }, [cards]);
 
-  // 특정 카드에 연결된 하위 CDF 카드 목록 (직속 하위카드 중 CDF)
   const getLinkedCdfCards = useCallback(
     (card) => {
       if (!card) return [];
@@ -1583,7 +1589,6 @@ export default function App() {
     [childrenByParent]
   );
 
-  // Op. 970 종결 시 미종결 하위 CDF / R카드 확인
   const getUnclosedDescendants = useCallback(
     (card) => {
       if (!card) return [];
@@ -1605,7 +1610,6 @@ export default function App() {
     [childrenByParent]
   );
 
-  // CDF 생성 모달 열기
   const openCdfCreationModal = (preselectedParentId = '') => {
     const fallbackParent = preselectedParentId || mainCards[0]?.id || '';
     setCdfParentId(fallbackParent);
@@ -1616,7 +1620,6 @@ export default function App() {
     setShowCdfModal(true);
   };
 
-  // CDF 생성 실행 (원본 카드 아래 하위 카드로 CDF 카드 생성 → 원본 카드에 CDF 표기 자동 반영)
   const handleCreateCdfCard = async (e) => {
     e.preventDefault();
     if (creatingCdf) return;
@@ -1701,6 +1704,76 @@ export default function App() {
       setErrorMsg(err.message || 'CDF 카드 생성 중 오류가 발생했습니다.');
     } finally {
       setCreatingCdf(false);
+    }
+  };
+
+  const handleImportRecurringR01Cards = async () => {
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      const { data: sourceCards, error } = await supabase
+        .from('job_cards')
+        .select('*')
+        .eq('next_ac_improve', true)
+        .neq('aircraft_no', activeAircraft);
+
+      if (error) throw error;
+
+      const existingNos = new Set(
+        cards.map((c) => String(c.card_no || '').trim().toUpperCase())
+      );
+
+      const candidates = (sourceCards || []).filter((src) => {
+        const noUpper = String(src.card_no || '').trim().toUpperCase();
+        return noUpper && !existingNos.has(noUpper);
+      });
+
+      if (candidates.length === 0) {
+        setNoticeMsg(`${activeAircraft}에 새로 가져올 이전 호기 반복 R01 카드가 없습니다.`);
+        return;
+      }
+
+      let nextOrder = Math.max(0, ...mainCards.map((c) => Number(c.sort_order) || 0));
+      const inserts = candidates.map((src) => {
+        nextOrder += 1;
+        return {
+          aircraft_no: activeAircraft,
+          parent_id: null,
+          wbs: String(nextOrder),
+          zone: src.zone || 'Center Tank',
+          sta: src.sta || '',
+          bl: src.bl || '',
+          assignee: '',
+          card_no: src.card_no,
+          description: src.description,
+          status: '대기',
+          delay_tag: '없음',
+          delay_sub: '해당없음',
+          next_ac_improve: true,
+          note: `[이전 호기 ${src.aircraft_no} 반복 R01 기본 반영]`,
+          status_history: [],
+          sort_order: nextOrder,
+        };
+      });
+
+      const { data: created, error: insErr } = await supabase
+        .from('job_cards')
+        .insert(inserts)
+        .select();
+
+      if (insErr) throw insErr;
+
+      setCards((prev) => [...prev, ...(created || [])]);
+      await writeLog({
+        cardNo: 'RECUR-R01',
+        actionType: 'STATUS',
+        detail: `${activeAircraft} 이전 호기 반복 R01 ${inserts.length}건 기본 반영`,
+      });
+      setNoticeMsg(`이전 호기 반복 R01 카드 ${inserts.length}건을 ${activeAircraft}에 반영했습니다.`);
+    } catch (err) {
+      console.error('반복 R01 반영 오류:', err);
+      setErrorMsg(err.message || '반복 R01 카드를 불러오는 중 오류가 발생했습니다.');
     }
   };
 
@@ -1938,7 +2011,6 @@ export default function App() {
         cardMap.set(String(c.card_no || '').trim().toUpperCase(), c);
       }
 
-      // 8열 포맷: 카드번호 | 구분(마스터/하위/별도) | 상위카드 | Zone | STA | BL | Opr | 내용
       const parsedRows = rows.map((line) => {
         const cols = splitBulkLine(line);
         const card_no = (cols[0] || '').trim();
@@ -2281,7 +2353,6 @@ export default function App() {
       return;
     }
 
-    // Op. 970 / 종결(Closed) 시 미종결 하위 CDF·R카드 또는 연결 CDF 번호 점검
     if (nextStatus === 'Closed') {
       const unclosed = getUnclosedDescendants(card);
       const linkedCdfs = getLinkedCdfCards(card);
@@ -2915,7 +2986,7 @@ export default function App() {
               checked={!!editForm.next_ac_improve}
               onChange={(e) => setEditForm((p) => ({ ...p, next_ac_improve: e.target.checked }))}
             />
-            <span>차기 호기 개선 반영</span>
+            <span>차기 호기 개선 반영 (이전 호기 반복 R01 대상)</span>
           </label>
 
           <div>
@@ -3457,7 +3528,7 @@ export default function App() {
                 <div className="font-bold">대상 카드: [{deleteModal.card?.card_no}]</div>
                 <div className="font-semibold">세부항목: {deleteModal.item?.title}</div>
                 <p className="text-[11px] leading-relaxed">
-                  선택한 세부항목 1개만 삭제됩니다. (삭제 후 상단 <strong>[삭제 복구]</strong>에서 되돌릴 수 있습니다.)
+                  선택한 세부항목 1개만 삭제됩니다. (삭제 후 <strong>보기/도구 &gt; 삭제 복구</strong>에서 되돌릴 수 있습니다.)
                 </p>
               </div>
             ) : (
@@ -3474,15 +3545,14 @@ export default function App() {
                   ))}
                 </div>
                 <p className="text-[11px] leading-relaxed">
-                  선택한 카드 및 관련 세부항목 <strong>{deleteModal.checklistCount}건</strong>이 삭제됩니다. (상단{' '}
-                  <strong>[삭제 복구]</strong>에서 되돌릴 수 있습니다.)
+                  선택한 카드 및 관련 세부항목 <strong>{deleteModal.checklistCount}건</strong>이 삭제됩니다. (<strong>보기/도구 &gt; 삭제 복구</strong>에서 되돌릴 수 있습니다.)
                 </p>
               </div>
             )}
 
             {deleteModal.secondStepConfirmed && (
               <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 font-semibold text-amber-900">
-                2차 확인입니다. 정말 삭제하시겠습니까? (실수 시 상단 [삭제 복구]에서 되돌릴 수 있습니다)
+                2차 확인입니다. 정말 삭제하시겠습니까? (실수 시 보기/도구 &gt; 삭제 복구에서 되돌릴 수 있습니다)
               </div>
             )}
 
@@ -3588,11 +3658,12 @@ export default function App() {
             <div>
               <div className="text-sm font-bold">{activeAircraft} 작업카드 관리</div>
               <div className="text-xs text-slate-500">
-                새 카드를 직접 추가하거나 <strong>+ CDF 생성</strong>으로 하위 CDF 카드를 만들고, CDF 카드에서{' '}
-                <strong>+ 하위카드(R01)</strong>를 붙일 수 있습니다.
+                메인 액션으로 카드·CDF·일괄등록을 처리하고, 기타 도구는 <strong>보기/도구</strong>에서 열 수 있습니다.
               </div>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+
+            <div className="relative flex flex-wrap items-center gap-2">
+              {/* 메인 액션 3개: 카드추가, CDF생성, 일괄등록 */}
               <button
                 type="button"
                 onClick={() => {
@@ -3601,8 +3672,9 @@ export default function App() {
                 }}
                 className="rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700"
               >
-                {showNewCardForm ? '카드 추가 폼 닫기' : '+ 카드 추가'}
+                {showNewCardForm ? '카드 추가 닫기' : '+ 카드 추가'}
               </button>
+
               <button
                 type="button"
                 onClick={() => openCdfCreationModal('')}
@@ -3610,13 +3682,7 @@ export default function App() {
               >
                 + CDF 생성
               </button>
-              <button
-                type="button"
-                onClick={openGanttPopup}
-                className="rounded-lg bg-slate-900 px-3.5 py-2 text-sm font-semibold text-white hover:bg-slate-800"
-              >
-                간트차트 새 창 열기
-              </button>
+
               <button
                 type="button"
                 onClick={() => {
@@ -3627,34 +3693,77 @@ export default function App() {
               >
                 일괄등록
               </button>
+
+              {/* 선택 시에만 나타나는 선택 삭제 */}
+              {selectedCardIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={openSelectedCardsDeleteModal}
+                  className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2 text-sm font-semibold text-red-700 hover:bg-red-100"
+                >
+                  선택 삭제 ({selectedCardIds.length})
+                </button>
+              )}
+
+              {/* 보기/도구 메뉴: 간트차트 열기, 담당자 관리, 삭제 복구 */}
               <button
                 type="button"
-                onClick={() => {
-                  setErrorMsg('');
-                  setShowAssigneeModal(true);
-                }}
+                onClick={() => setShowToolsMenu((prev) => !prev)}
                 className="rounded-lg border border-slate-300 bg-slate-50 px-3.5 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-100"
               >
-                담당자 관리 ({assigneeOptions.length})
+                보기/도구 ▾
               </button>
-              <button
-                type="button"
-                disabled={selectedCardIds.length === 0}
-                onClick={openSelectedCardsDeleteModal}
-                className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                선택 삭제 ({selectedCardIds.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setErrorMsg('');
-                  setShowTrashModal(true);
-                }}
-                className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-sm font-semibold text-amber-900 hover:bg-amber-100"
-              >
-                삭제 복구 ({trashForActiveAircraft.length})
-              </button>
+
+              {showToolsMenu && (
+                <div
+                  onMouseLeave={() => setShowToolsMenu(false)}
+                  className="absolute right-0 top-11 z-30 w-52 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-xl"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowToolsMenu(false);
+                      openGanttPopup();
+                    }}
+                    className="w-full rounded-lg px-3 py-2 text-left font-semibold text-slate-800 hover:bg-slate-100"
+                  >
+                    간트차트 열기
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowToolsMenu(false);
+                      setErrorMsg('');
+                      setShowAssigneeModal(true);
+                    }}
+                    className="w-full rounded-lg px-3 py-2 text-left font-semibold text-slate-800 hover:bg-slate-100"
+                  >
+                    담당자 관리 ({assigneeOptions.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowToolsMenu(false);
+                      setErrorMsg('');
+                      setShowTrashModal(true);
+                    }}
+                    className="w-full rounded-lg px-3 py-2 text-left font-semibold text-amber-800 hover:bg-amber-50"
+                  >
+                    삭제 복구 ({trashForActiveAircraft.length})
+                  </button>
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowToolsMenu(false);
+                      handleImportRecurringR01Cards();
+                    }}
+                    className="w-full rounded-lg px-3 py-2 text-left font-semibold text-indigo-700 hover:bg-indigo-50"
+                  >
+                    이전 호기 반복 R01 불러오기
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 
@@ -3895,28 +4004,8 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <div className="flex items-center rounded-lg border border-slate-300 bg-slate-50">
-                        <button
-                          type="button"
-                          disabled={isFirstMain}
-                          onClick={() => handleMoveCardOrder(main, 'up')}
-                          title="위로 이동"
-                          className="px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-30"
-                        >
-                          ▲
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isLastMain}
-                          onClick={() => handleMoveCardOrder(main, 'down')}
-                          title="아래로 이동"
-                          className="border-l border-slate-300 px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-30"
-                        >
-                          ▼
-                        </button>
-                      </div>
-
+                    {/* 메인카드 우측: [상세·체크] + [상태 셀렉트] + [+ 추가 / 순서] 메뉴 */}
+                    <div className="relative flex items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => handleToggleDetailDrawer(main.id)}
@@ -3926,39 +4015,7 @@ export default function App() {
                             : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                         }`}
                       >
-                        {isDetailOpenHere ? '상세 닫기 ▲' : '상세·체크 열기 ▼'}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => openCdfCreationModal(main.id)}
-                        className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
-                      >
-                        + CDF 생성
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleToggleInlineChildForm(main)}
-                        className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
-                          isAddingChildHere
-                            ? 'bg-slate-200 text-slate-800'
-                            : 'bg-blue-50 text-blue-700 hover:bg-blue-100'
-                        }`}
-                      >
-                        {isAddingChildHere ? '닫기' : '+ 하위카드 추가'}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleToggleInlineItemForm(main)}
-                        className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
-                          isAddingMainItemHere
-                            ? 'bg-slate-200 text-slate-800'
-                            : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                        }`}
-                      >
-                        {isAddingMainItemHere ? '닫기' : '+ 세부항목 추가'}
+                        {isDetailOpenHere ? '닫기' : '상세·체크'}
                       </button>
 
                       <select
@@ -3972,6 +4029,79 @@ export default function App() {
                           </option>
                         ))}
                       </select>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenMainMenuCardId((prev) => (prev === main.id ? null : main.id))
+                        }
+                        className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        + 추가 / 순서
+                      </button>
+
+                      {openMainMenuCardId === main.id && (
+                        <div
+                          onMouseLeave={() => setOpenMainMenuCardId(null)}
+                          className="absolute right-0 top-8 z-20 w-44 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-lg"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenMainMenuCardId(null);
+                              openCdfCreationModal(main.id);
+                            }}
+                            className="w-full rounded-lg px-2.5 py-1.5 text-left font-semibold text-rose-700 hover:bg-rose-50"
+                          >
+                            + CDF 생성
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenMainMenuCardId(null);
+                              handleToggleInlineChildForm(main);
+                            }}
+                            className="w-full rounded-lg px-2.5 py-1.5 text-left font-semibold text-blue-700 hover:bg-blue-50"
+                          >
+                            + 하위카드 추가
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenMainMenuCardId(null);
+                              handleToggleInlineItemForm(main);
+                            }}
+                            className="w-full rounded-lg px-2.5 py-1.5 text-left font-semibold text-emerald-700 hover:bg-emerald-50"
+                          >
+                            + 세부항목 추가
+                          </button>
+                          <div className="my-1 border-t border-slate-100" />
+                          <div className="flex gap-1">
+                            <button
+                              type="button"
+                              disabled={isFirstMain}
+                              onClick={() => {
+                                setOpenMainMenuCardId(null);
+                                handleMoveCardOrder(main, 'up');
+                              }}
+                              className="flex-1 rounded bg-slate-100 py-1 font-bold text-slate-700 hover:bg-slate-200 disabled:opacity-30"
+                            >
+                              ▲ 위로
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isLastMain}
+                              onClick={() => {
+                                setOpenMainMenuCardId(null);
+                                handleMoveCardOrder(main, 'down');
+                              }}
+                              className="flex-1 rounded bg-slate-100 py-1 font-bold text-slate-700 hover:bg-slate-200 disabled:opacity-30"
+                            >
+                              ▼ 아래로
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -4200,28 +4330,8 @@ export default function App() {
                                 </div>
                               </div>
 
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <div className="flex items-center rounded border border-slate-300 bg-white">
-                                  <button
-                                    type="button"
-                                    disabled={isFirstChild}
-                                    onClick={() => handleMoveCardOrder(child, 'up')}
-                                    title="위로 이동"
-                                    className="px-1.5 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-30"
-                                  >
-                                    ▲
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={isLastChild}
-                                    onClick={() => handleMoveCardOrder(child, 'down')}
-                                    title="아래로 이동"
-                                    className="border-l border-slate-300 px-1.5 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-30"
-                                  >
-                                    ▼
-                                  </button>
-                                </div>
-
+                              {/* 하위카드 우측: [상세] + [상태 셀렉트] + [⋯] 메뉴 */}
+                              <div className="relative flex items-center gap-1.5">
                                 <button
                                   type="button"
                                   onClick={() => handleToggleDetailDrawer(child.id)}
@@ -4231,33 +4341,7 @@ export default function App() {
                                       : 'bg-white text-slate-700 ring-1 ring-slate-300 hover:bg-slate-100'
                                   }`}
                                 >
-                                  {isChildDetailOpen ? '상세 닫기 ▲' : '상세 열기 ▼'}
-                                </button>
-
-                                {childIsCdf && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleToggleInlineChildForm(child)}
-                                    className={`rounded px-2 py-1 text-[11px] font-semibold transition ${
-                                      isAddingRUnderCdfHere
-                                        ? 'bg-slate-200 text-slate-800'
-                                        : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
-                                    }`}
-                                  >
-                                    {isAddingRUnderCdfHere ? '닫기' : '+ 하위카드(R01)'}
-                                  </button>
-                                )}
-
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleInlineItemForm(child)}
-                                  className={`rounded px-2 py-1 text-[11px] font-semibold transition ${
-                                    isAddingChildItemHere
-                                      ? 'bg-slate-200 text-slate-800'
-                                      : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                                  }`}
-                                >
-                                  {isAddingChildItemHere ? '닫기' : '+ 세부항목 추가'}
+                                  {isChildDetailOpen ? '닫기' : '상세'}
                                 </button>
 
                                 <select
@@ -4272,6 +4356,74 @@ export default function App() {
                                     </option>
                                   ))}
                                 </select>
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setOpenSubMenuCardId((prev) =>
+                                      prev === child.id ? null : child.id
+                                    )
+                                  }
+                                  className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                                  title="추가·순서 작업"
+                                >
+                                  ⋯
+                                </button>
+
+                                {openSubMenuCardId === child.id && (
+                                  <div
+                                    onMouseLeave={() => setOpenSubMenuCardId(null)}
+                                    className="absolute right-0 top-8 z-20 w-44 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-lg"
+                                  >
+                                    {childIsCdf && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenSubMenuCardId(null);
+                                          handleToggleInlineChildForm(child);
+                                        }}
+                                        className="w-full rounded-lg px-2.5 py-1.5 text-left font-semibold text-indigo-700 hover:bg-indigo-50"
+                                      >
+                                        + 하위카드(R01)
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenSubMenuCardId(null);
+                                        handleToggleInlineItemForm(child);
+                                      }}
+                                      className="w-full rounded-lg px-2.5 py-1.5 text-left font-semibold text-emerald-700 hover:bg-emerald-50"
+                                    >
+                                      + 세부항목 추가
+                                    </button>
+                                    <div className="my-1 border-t border-slate-100" />
+                                    <div className="flex gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={isFirstChild}
+                                        onClick={() => {
+                                          setOpenSubMenuCardId(null);
+                                          handleMoveCardOrder(child, 'up');
+                                        }}
+                                        className="flex-1 rounded bg-slate-100 py-1 font-bold text-slate-700 hover:bg-slate-200 disabled:opacity-30"
+                                      >
+                                        ▲ 위로
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isLastChild}
+                                        onClick={() => {
+                                          setOpenSubMenuCardId(null);
+                                          handleMoveCardOrder(child, 'down');
+                                        }}
+                                        className="flex-1 rounded bg-slate-100 py-1 font-bold text-slate-700 hover:bg-slate-200 disabled:opacity-30"
+                                      >
+                                        ▼ 아래로
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             </div>
 
@@ -4467,7 +4619,7 @@ export default function App() {
                                                 : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                                             }`}
                                           >
-                                            {isRDetailOpen ? '상세 닫기 ▲' : '상세 열기 ▼'}
+                                            {isRDetailOpen ? '닫기' : '상세'}
                                           </button>
                                           <select
                                             value={rCard.status}

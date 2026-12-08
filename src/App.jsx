@@ -1,2119 +1,3918 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { createClient } from '@supabase/supabase-js';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { supabase } from './lib/supabase';
 
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
-const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
-const supabase =
-  SUPABASE_URL && SUPABASE_ANON_KEY
-    ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
-    : null;
+const DEFAULT_AIRCRAFTS = ['1호기', '2호기'];
+const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'QA대기', 'Closed'];
+const ZONE_OPTIONS = ['전체', 'Center Tank', 'Pressure Deck', 'Wheel Well'];
+const CARD_ZONE_OPTIONS = ['Center Tank', 'Pressure Deck', 'Wheel Well'];
 
-const STATUS_LIST = ['대기', '진행중', 'Hold', 'QA대기', 'Closed'];
-const HOLD_REASONS = [
-  '엔지니어링(CDF/NRC/EO)',
-  '자재/부품 대기',
-  '치구/장비 대기',
-  'NDT/검사 대기',
-  '타팀/선행작업 대기',
+// 초기 기본 담당자 명단 (화면의 [담당자 관리]에서 추가/삭제 가능)
+const DEFAULT_ASSIGNEES = ['김철수', '이영희', '박민수', '정지훈', '현장작업자'];
+
+const HOLD_REASON_OPTIONS = [
+  '자재/패스너 대기',
+  '엔지니어링(NRC/EO)',
+  '장비/툴링',
+  '인력/작업순서',
   '기타',
 ];
 
-const NDT_KEYWORDS = ['PT', 'HFEC', 'NDT', 'UT', 'ET', 'MT', 'RT'];
-
-const DEFAULT_ASSIGNEES = [
-  '차성민',
-  '작업자A',
-  '작업자B',
-  '인스펙터',
-  '엔지니어',
+const QA_REASON_OPTIONS = [
+  '도면/SRM 해석 확인',
+  '검사 기준/규격 문의',
+  '수정/재작업 확인',
+  '문서/로그 보완',
+  '기타',
 ];
 
-function nowIso() {
-  return new Date().toISOString();
-}
+const DELAY_TAG_OPTIONS = [
+  '없음',
+  '자재/패스너 대기',
+  '엔지니어링(NRC/EO)',
+  '장비/툴링',
+  '인력/작업순서',
+  '기타',
+];
+
+const STORAGE_AIRCRAFT_KEY = 'p2f_sec44_aircraft_list_v1';
+const STORAGE_BACKUP_KEY = 'p2f_sec44_aircraft_backups_v1';
+const STORAGE_DELETED_TRASH_KEY = 'p2f_sec44_deleted_trash_v1';
+const STORAGE_ASSIGNEES_KEY = 'p2f_sec44_assignees_v1';
+const GANTT_CHANNEL_NAME = 'p2f_sec44_gantt_sync_v1';
+const MAX_LOCAL_BACKUPS = 5;
+const MAX_TRASH_ITEMS = 10;
+
+const EMPTY_NEW_CARD = {
+  card_no: '',
+  description: '',
+  zone: 'Center Tank',
+  sta: '',
+  bl: '',
+  assignee: '',
+};
+
+const EMPTY_CHILD = {
+  card_no: '',
+  description: '',
+  zone: 'Center Tank',
+  sta: '',
+  bl: '',
+  assignee: '',
+};
 
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
 }
 
-function makeId(prefix = 'card') {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+function shortDate(val) {
+  if (!val) return '';
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return String(val).slice(0, 10);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${mm}.${dd}`;
 }
 
-function normalizeStatus(st) {
-  if (!st) return '대기';
-  const lower = String(st).toLowerCase();
-  if (lower === 'closed' || st === '종결' || st === '완료') return 'Closed';
-  if (lower === 'hold' || st === '보류') return 'Hold';
-  if (st.includes('QA')) return 'QA대기';
-  if (st === '진행중' || lower === 'in progress' || lower === 'wip') return '진행중';
-  return '대기';
+function checkedDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return `${yyyy}.${mm}.${dd} ${hh}:${min}`;
 }
 
-function detectCardType(card) {
-  if (card.card_type) return card.card_type;
-  if (card.cdf_no || String(card.card_no || '').toUpperCase().startsWith('CDF')) {
-    return 'CDF';
-  }
-  if (/-R0?\d+/i.test(String(card.card_no || ''))) {
-    return 'R';
-  }
-  return 'SM';
-}
-
-function hasNdtBadge(card) {
-  const text = `${card.card_no || ''} ${card.title || ''} ${card.notes || ''} ${(
-    card.checklist || []
-  )
-    .map((i) => i.text || '')
-    .join(' ')}`.toUpperCase();
-  return NDT_KEYWORDS.some((kw) => new RegExp(`\\b${kw}\\b`).test(text));
-}
-
-function calcProgress(card) {
-  const list = card.checklist || [];
-  if (list.length > 0) {
-    const done = list.filter((i) => i.done).length;
-    return Math.round((done / list.length) * 100);
-  }
-  if (typeof card.progress === 'number') return card.progress;
-  if (card.status === 'Closed') return 100;
-  if (card.status === '진행중') return 40;
-  if (card.status === 'QA대기') return 85;
+function calcProgressPct(doneCount, totalCount, status) {
+  if (totalCount > 0) return Math.round((doneCount / totalCount) * 100);
+  if (status === 'Closed') return 100;
+  if (status === 'QA대기') return 80;
+  if (status === '진행중') return 30;
   return 0;
 }
 
-function seedCards(aircraft = '1호기') {
-  const sm1Id = `${aircraft}-sm-1`;
-  const cdf1Id = `${aircraft}-cdf-1`;
-  return [
-    {
-      id: sm1Id,
-      aircraft,
-      card_no: '777-53-40-FB609-001-SM',
-      card_type: 'SM',
-      parent_card_id: null,
-      cdf_no: '',
-      title: 'INSTL - LONGITUDINAL BEAM, LBL96, SEC 44',
-      zone: 'SEC 44',
-      sta: 'STA 520',
-      bl: 'LBL 96',
-      opr: '010-990',
+function hasNdtKeyword(text = '') {
+  const upper = String(text).toUpperCase();
+  return /\b(PT|HFEC|NDT)\b/.test(upper);
+}
+
+function parseChecklistTitle(rawTitle = '') {
+  const raw = String(rawTitle || '').trim();
+  const match = raw.match(/^\[?Opr\.?\s*([0-9A-Za-z-]+)\]?\s*(.*)$/i);
+  if (match) {
+    return {
+      oprNo: match[1],
+      body: (match[2] || '').trim() || raw,
+    };
+  }
+  return { oprNo: '', body: raw };
+}
+
+function getChecklistHighlightStyle(text = '') {
+  const upper = String(text || '').toUpperCase();
+  if (/\b(NDT|PT|HFEC)\b/.test(upper)) {
+    return {
+      rowClass: 'border-amber-200/90 bg-amber-50/45 hover:bg-amber-50/80',
+      badgeText: '검사',
+      badgeClass: 'bg-amber-100 text-amber-800 border border-amber-200',
+    };
+  }
+  if (/\b(HI-LOK|RIVET|BOLT|TORQUE)\b/.test(upper)) {
+    return {
+      rowClass: 'border-sky-200/80 bg-sky-50/35 hover:bg-sky-50/70',
+      badgeText: '체결',
+      badgeClass: 'bg-sky-100 text-sky-800 border border-sky-200',
+    };
+  }
+  if (/\b(TRIM|TRIMMING|PRIME|SEAL|FAY)\b/.test(upper)) {
+    return {
+      rowClass: 'border-emerald-200/80 bg-emerald-50/35 hover:bg-emerald-50/70',
+      badgeText: '가공/표면',
+      badgeClass: 'bg-emerald-100 text-emerald-800 border border-emerald-200',
+    };
+  }
+  return {
+    rowClass: 'border-slate-200/90 bg-white hover:bg-slate-50',
+    badgeText: '',
+    badgeClass: '',
+  };
+}
+
+function hasCardNdt(card, checklistsMap, childCards = []) {
+  if (!card) return false;
+  if (hasNdtKeyword(card.description)) return true;
+  const ownItems = checklistsMap?.[card.id] || [];
+  if (ownItems.some((it) => hasNdtKeyword(it.title) || hasNdtKeyword(it.caution))) {
+    return true;
+  }
+  if (childCards.length > 0) {
+    return childCards.some((kid) => hasCardNdt(kid, checklistsMap));
+  }
+  return false;
+}
+
+function getWorkStageLabel(doneCount, totalCount, status) {
+  const pct = calcProgressPct(doneCount, totalCount, status);
+  if (status === 'Closed' && totalCount === 0) return '완료(Closed · 100%)';
+  if (status === 'Hold') return `보류(Hold · ${pct}%)`;
+  if (totalCount === 0) {
+    return status === '대기' ? '착수 전 (0%)' : `${status} (${pct}%)`;
+  }
+  if (pct === 0) return `착수 전 (0% · ${doneCount}/${totalCount})`;
+  if (pct < 40) return `초기 분해/점검 (${pct}% · ${doneCount}/${totalCount})`;
+  if (pct < 80) return `조립/체결 진행중 (${pct}% · ${doneCount}/${totalCount})`;
+  if (pct < 100) return `마무리/검사 직전 (${pct}% · ${doneCount}/${totalCount})`;
+  return `체크 완료 · QA/종료 대기 (100% · ${doneCount}/${totalCount})`;
+}
+
+function getStatusDateSummary(card) {
+  const parts = [];
+  if (card.actual_start) parts.push(`착수 ${shortDate(card.actual_start)}`);
+  if (card.hold_start) parts.push(`보류 ${shortDate(card.hold_start)}`);
+  if (card.close_date) parts.push(`종료 ${shortDate(card.close_date)}`);
+  return parts.join(' · ');
+}
+
+function getCardStart(c) {
+  return c.actual_start || c.hold_start || c.close_date || '';
+}
+
+function getCardEnd(c) {
+  return c.close_date || c.hold_start || c.actual_start || '';
+}
+
+function loadJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // 무시
+  }
+}
+
+function splitBulkLine(line) {
+  if (line.includes('\t')) {
+    return line.split('\t').map((v) => v.trim());
+  }
+  if (line.includes('|')) {
+    return line.split('|').map((v) => v.trim());
+  }
+  const matches = line.match(/(".*?"|[^",\s]+)(?=\s*,|\s*$)/g);
+  if (matches && matches.length > 1) {
+    return matches.map((v) => v.replace(/^"|"$/g, '').trim());
+  }
+  return line.split(',').map((v) => v.replace(/^"|"$/g, '').trim());
+}
+
+function sortCardsByOrder(a, b) {
+  const diff = (Number(a.sort_order) || 0) - (Number(b.sort_order) || 0);
+  if (diff !== 0) return diff;
+  return String(a.card_no || '').localeCompare(String(b.card_no || ''));
+}
+
+function addStatusHistory(card, nextStatus, info = {}) {
+  const date = info.date || todayStr();
+  const list = Array.isArray(card.status_history) ? [...card.status_history] : [];
+
+  if (list.length > 0) {
+    const lastIdx = list.length - 1;
+    const last = list[lastIdx];
+    const effectiveEnd = !last.end || last.end < date ? date : last.end;
+    list[lastIdx] = { ...last, end: effectiveEnd };
+  } else if (card.actual_start && card.actual_start < date) {
+    list.push({
       status: '진행중',
-      hold_reason: '',
-      assignee: '차성민',
-      actual_start: todayStr(),
-      next_ac_improve: false,
-      notes: 'Op. 970 검사 전 CDF/R카드 종결 여부 확인 필요',
-      sort_order: 1,
-      deleted_at: null,
-      checklist: [
-        { id: makeId('chk'), text: '기존 브라켓/패스너 탈거 및 홀 상태 점검', done: true },
-        { id: makeId('chk'), text: 'Longitudinal Beam 가조립 및 엣지 마진 확인', done: true },
-        { id: makeId('chk'), text: 'HFEC / NDT 점검 및 실링 마감', done: false },
-        { id: makeId('chk'), text: 'Op. 970 Discrepancy 확인 및 Op. 990 Close', done: false },
-      ],
-    },
-    {
-      id: cdf1Id,
-      aircraft,
-      card_no: 'CDF-26042',
-      card_type: 'CDF',
-      parent_card_id: sm1Id,
-      cdf_no: 'CDF-26042',
-      title: '스킨/프레임 간섭 발생에 따른 CDF 발행 및 트림 조치',
-      zone: 'SEC 44',
-      sta: 'STA 520',
-      bl: 'LBL 96',
-      opr: '010-990',
+      start: card.actual_start,
+      end: date,
+      tag: '없음',
+      reason: '',
+    });
+  }
+
+  if (nextStatus !== 'Closed') {
+    list.push({
+      status: nextStatus,
+      start: date,
+      end: date,
+      tag: info.tag || '기타',
+      reason: (info.reason || '').trim(),
+    });
+  }
+
+  return list;
+}
+
+function getClosedBarSegments(card, startRaw, endRaw) {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const sTs = new Date(`${startRaw}T00:00:00`).getTime();
+  const eTs = new Date(`${endRaw}T00:00:00`).getTime();
+  if (Number.isNaN(sTs) || Number.isNaN(eTs)) {
+    return [{ status: '진행중', widthPct: 100, label: '완료', reason: '' }];
+  }
+
+  const safeStart = Math.min(sTs, eTs);
+  const safeEnd = Math.max(sTs, eTs);
+  const span = Math.max(dayMs, safeEnd - safeStart + dayMs);
+
+  const history = Array.isArray(card.status_history) ? card.status_history : [];
+  const delays = history.filter((h) => h.status === 'Hold' || h.status === 'QA대기');
+
+  if (delays.length === 0) {
+    return [{ status: '진행중', widthPct: 100, label: '지연 없음', reason: '' }];
+  }
+
+  const issueParts = delays.map((d) => {
+    const dStart = new Date(`${d.start || startRaw}T00:00:00`).getTime();
+    const dEnd = new Date(`${d.end || d.start || endRaw}T00:00:00`).getTime();
+    const cStart = Math.max(safeStart, Number.isNaN(dStart) ? safeStart : dStart);
+    const cEnd = Math.min(safeEnd, Number.isNaN(dEnd) ? cStart : Math.max(cStart, dEnd));
+    const widthPct = Math.max(10, Math.min(40, ((cEnd - cStart + dayMs) / span) * 100));
+    return {
+      status: d.status,
+      widthPct,
+      label: `${d.status} (${shortDate(d.start)}${
+        d.end && d.end !== d.start ? `~${shortDate(d.end)}` : ''
+      })`,
+      tag: d.tag || '',
+      reason: d.reason || '',
+    };
+  });
+
+  const sumIssue = issueParts.reduce((acc, p) => acc + p.widthPct, 0);
+  const normalizedIssues =
+    sumIssue > 75
+      ? issueParts.map((p) => ({ ...p, widthPct: (p.widthPct / sumIssue) * 75 }))
+      : issueParts;
+
+  const workTotal = Math.max(25, 100 - normalizedIssues.reduce((acc, p) => acc + p.widthPct, 0));
+  const eachWork = workTotal / (normalizedIssues.length + 1);
+
+  const result = [];
+  normalizedIssues.forEach((item, idx) => {
+    result.push({
       status: '진행중',
-      hold_reason: '',
-      assignee: '차성민',
-      actual_start: todayStr(),
-      next_ac_improve: true,
-      notes: 'R01 작업카드와 연계 수행 중',
-      sort_order: 2,
-      deleted_at: null,
-      checklist: [
-        { id: makeId('chk'), text: 'CDF 이슈 등록 및 엔지니어링 처분 확인', done: true },
-        { id: makeId('chk'), text: '연계 R01 카드 수행 및 종결 확인', done: false },
-      ],
-    },
-    {
-      id: `${aircraft}-r-1`,
-      aircraft,
-      card_no: '777-53-40-FB609-001-R01',
-      card_type: 'R',
-      parent_card_id: cdf1Id,
-      cdf_no: '',
-      title: '간섭부 트림 및 보강 플레이트 설치 (R01)',
-      zone: 'SEC 44',
-      sta: 'STA 520',
-      bl: 'LBL 96',
-      opr: '010-990',
-      status: '진행중',
-      hold_reason: '',
-      assignee: '작업자A',
-      actual_start: todayStr(),
-      next_ac_improve: false,
-      notes: 'CDF-26042 연계 작업카드',
-      sort_order: 3,
-      deleted_at: null,
-      checklist: [
-        { id: makeId('chk'), text: '간섭부 트림 및 표면 프라이머 도포', done: true },
-        { id: makeId('chk'), text: '보강 플레이트 체결 및 검사', done: false },
-      ],
-    },
-  ];
+      widthPct: eachWork,
+      label: idx === 0 ? '착수/진행' : '재개',
+      reason: '',
+    });
+    result.push(item);
+  });
+  result.push({ status: '진행중', widthPct: eachWork, label: '완료', reason: '' });
+
+  return result;
+}
+
+function getDelayReasons(card) {
+  const history = Array.isArray(card.status_history) ? card.status_history : [];
+  const items = history
+    .filter((h) => h.status === 'Hold' || h.status === 'QA대기')
+    .map((h, i) => ({
+      id: `${h.status}-${i}`,
+      status: h.status,
+      start: h.start || '',
+      end: h.end || '',
+      tag: h.tag || '기타',
+      reason: h.reason || '사유 미기재',
+    }));
+
+  if (items.length > 0) return items;
+
+  if (card.delay_tag && card.delay_tag !== '없음') {
+    return [
+      {
+        id: 'legacy',
+        status: card.status === 'QA대기' ? 'QA대기' : 'Hold',
+        start: card.hold_start || '',
+        end: card.close_date || '',
+        tag: card.delay_tag,
+        reason: card.delay_sub && card.delay_sub !== '해당없음' ? card.delay_sub : '사유 미기재',
+      },
+    ];
+  }
+  return [];
+}
+
+function buildGanttModel(mainCards, childrenByParent, checklists, isExpanded) {
+  const rows = [];
+  for (const main of mainCards) {
+    const kids = childrenByParent[main.id] || [];
+    const expanded = isExpanded(main.id);
+    const groupCards = expanded ? [main] : [main, ...kids];
+
+    const starts = groupCards.map(getCardStart).filter(Boolean).sort();
+    const ends = groupCards.map(getCardEnd).filter(Boolean).sort();
+
+    const groupItems = [main, ...kids].flatMap((c) => checklists[c.id] || []);
+    const doneCount = groupItems.filter((i) => i.is_done).length;
+    const pct = calcProgressPct(doneCount, groupItems.length, main.status);
+
+    rows.push({
+      card: main,
+      isChild: false,
+      childCount: kids.length,
+      expanded,
+      startRaw: starts[0] || '',
+      endRaw: ends[ends.length - 1] || '',
+      pct,
+      status: main.status,
+      delays: getDelayReasons(main),
+    });
+
+    if (expanded && kids.length > 0) {
+      for (const child of kids) {
+        const cItems = checklists[child.id] || [];
+        const cDone = cItems.filter((i) => i.is_done).length;
+        rows.push({
+          card: child,
+          isChild: true,
+          childCount: 0,
+          expanded: false,
+          startRaw: getCardStart(child),
+          endRaw: getCardEnd(child),
+          pct: calcProgressPct(cDone, cItems.length, child.status),
+          status: child.status,
+          delays: getDelayReasons(child),
+        });
+      }
+    }
+  }
+
+  const dayMs = 24 * 60 * 60 * 1000;
+  const dated = rows.filter((r) => r.startRaw || r.endRaw);
+
+  if (dated.length === 0) {
+    return {
+      titleRange: '작업일 기록 시 날짜 막대 표시',
+      dayHeaders: [],
+      items: rows.slice(0, 20).map((r) => ({
+        ...r,
+        hasDates: false,
+        leftPct: 0,
+        widthPct: 0,
+        dateText: '날짜 미입력',
+        segments: [],
+      })),
+    };
+  }
+
+  const allTs = dated.flatMap((r) =>
+    [r.startRaw, r.endRaw]
+      .filter(Boolean)
+      .map((d) => new Date(`${d}T00:00:00`).getTime())
+      .filter((t) => !Number.isNaN(t))
+  );
+
+  const minTs = Math.min(...allTs);
+  const maxTs = Math.max(...allTs);
+  const totalSpan = Math.max(dayMs, maxTs - minTs + dayMs);
+
+  const dayCount = Math.min(62, Math.max(7, Math.round((maxTs - minTs) / dayMs) + 1));
+  const dayHeaders = Array.from({ length: dayCount }, (_, idx) => {
+    const d = new Date(minTs + idx * dayMs);
+    return {
+      key: `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`,
+      dayNum: d.getDate(),
+      md: shortDate(d),
+    };
+  });
+
+  const items = rows.map((r) => {
+    if (!r.startRaw && !r.endRaw) {
+      return {
+        ...r,
+        hasDates: false,
+        leftPct: 0,
+        widthPct: 0,
+        dateText: '날짜 미입력',
+        segments: [],
+      };
+    }
+
+    const s = r.startRaw || r.endRaw;
+    const e = r.endRaw || r.startRaw;
+    const sTs = new Date(`${s}T00:00:00`).getTime();
+    const eTs = new Date(`${e}T00:00:00`).getTime();
+    const safeStart = Math.min(sTs, eTs);
+    const safeEnd = Math.max(sTs, eTs);
+
+    const leftPct = Math.max(0, Math.min(94, ((safeStart - minTs) / totalSpan) * 100));
+    const widthPct = Math.max(
+      10,
+      Math.min(100 - leftPct, ((safeEnd - safeStart + dayMs) / totalSpan) * 100)
+    );
+    const dateText = s !== e ? `${shortDate(s)} ~ ${shortDate(e)}` : `${shortDate(s)}`;
+    const segments = r.status === 'Closed' ? getClosedBarSegments(r.card, s, e) : [];
+
+    return {
+      ...r,
+      hasDates: true,
+      leftPct,
+      widthPct,
+      dateText,
+      segments,
+    };
+  });
+
+  const baseDate = new Date(minTs);
+  return {
+    titleRange: `${baseDate.getFullYear()}년 ${baseDate.getMonth() + 1}월 (${shortDate(
+      new Date(minTs)
+    )} ~ ${shortDate(new Date(maxTs))})`,
+    dayHeaders,
+    items,
+  };
+}
+
+function AssigneeSelect({ value, onChange, options, className = '' }) {
+  const [isCustom, setIsCustom] = useState(false);
+  const hasLegacyOrCustomValue = Boolean(value && !options.includes(value));
+
+  if (isCustom) {
+    return (
+      <div className="flex items-center gap-1">
+        <input
+          type="text"
+          autoFocus
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder="임시/예외 담당자 직접 입력"
+          className={`min-w-0 flex-1 rounded border border-slate-300 bg-white px-2 py-1 ${className}`}
+        />
+        <button
+          type="button"
+          onClick={() => setIsCustom(false)}
+          className="shrink-0 rounded border border-slate-300 bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-200"
+        >
+          목록
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <select
+      value={value || ''}
+      onChange={(e) => {
+        const nextVal = e.target.value;
+        if (nextVal === '__CUSTOM__') {
+          setIsCustom(true);
+          onChange('');
+        } else {
+          onChange(nextVal);
+        }
+      }}
+      className={`w-full rounded border border-slate-300 bg-white px-2 py-1 ${className}`}
+    >
+      <option value="">담당자 선택 (미지정)</option>
+      {hasLegacyOrCustomValue && <option value={value}>{value} (목록 외/기존)</option>}
+      {options.map((name) => (
+        <option key={name} value={name}>
+          {name}
+        </option>
+      ))}
+      <option value="__CUSTOM__">+ 직접 입력...</option>
+    </select>
+  );
+}
+
+function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
+  const [expandedIds, setExpandedIds] = useState({});
+  const [pickedId, setPickedId] = useState(null);
+
+  const toggleRow = useCallback((id) => {
+    setExpandedIds((prev) => ({ ...prev, [id]: prev[id] === false ? true : false }));
+  }, []);
+
+  const isExpanded = useCallback((id) => expandedIds[id] !== false, [expandedIds]);
+
+  const { mainCards, childrenByParent } = useMemo(() => {
+    const mains = cards.filter((c) => !c.parent_id).sort(sortCardsByOrder);
+    const map = {};
+    for (const c of cards) {
+      if (c.parent_id) {
+        if (!map[c.parent_id]) map[c.parent_id] = [];
+        map[c.parent_id].push(c);
+      }
+    }
+    for (const pid of Object.keys(map)) {
+      map[pid].sort(sortCardsByOrder);
+    }
+    return { mainCards: mains, childrenByParent: map };
+  }, [cards]);
+
+  const gantt = useMemo(
+    () => buildGanttModel(mainCards, childrenByParent, checklists, isExpanded),
+    [mainCards, childrenByParent, checklists, isExpanded]
+  );
+
+  const pickedRow = useMemo(
+    () => gantt.items.find((it) => it.card.id === pickedId) || null,
+    [gantt.items, pickedId]
+  );
+
+  return (
+    <div className="min-h-screen bg-[#191919] text-[#e6e6e4]">
+      <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2 border-b border-[#2f2f2f] bg-[#202020] px-4 py-3">
+        <div>
+          <div className="text-[11px] font-bold text-sky-400">
+            B777 P2F SEC 44–45 · GANTT WINDOW
+          </div>
+          <h1 className="text-base font-bold text-white">
+            {aircraftNo} 타임라인 간트차트{' '}
+            <span className="ml-2 text-xs font-normal text-neutral-400">{gantt.titleRange}</span>
+          </h1>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 text-[11px] text-neutral-300">
+          <span className="flex items-center gap-1">
+            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-sky-600" />
+            진행/단일 막대
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-amber-500" />
+            Closed 후 Hold 구간
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-purple-500" />
+            Closed 후 QA대기 구간
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-emerald-600" />
+            Closed 완료 진행구간
+          </span>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-7xl space-y-4 p-4">
+        <div className="overflow-x-auto rounded-xl border border-[#2f2f2f] bg-[#1e1e1e]">
+          <div className="min-w-[820px]">
+            <div className="grid grid-cols-12 border-b border-[#2f2f2f] bg-[#252525] px-3 py-2 text-[11px] font-semibold text-neutral-400">
+              <div className="col-span-4">작업카드</div>
+              <div className="col-span-2">날짜</div>
+              <div className="col-span-6 flex justify-between gap-1 overflow-x-auto">
+                {gantt.dayHeaders.map((h) => (
+                  <span key={h.key} className="w-5 shrink-0 text-center" title={h.md}>
+                    {h.dayNum}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="divide-y divide-[#292929]">
+              {gantt.items.map((row) => {
+                const {
+                  card,
+                  isChild,
+                  childCount,
+                  expanded,
+                  hasDates,
+                  leftPct,
+                  widthPct,
+                  dateText,
+                  pct,
+                  status,
+                  segments,
+                } = row;
+                const showSegmented = status === 'Closed' && segments.length > 0;
+
+                return (
+                  <div
+                    key={card.id}
+                    onClick={() => setPickedId(card.id)}
+                    className={`grid cursor-pointer grid-cols-12 items-center gap-2 px-3 py-2 text-xs ${
+                      pickedId === card.id ? 'bg-[#2a3342]' : 'hover:bg-[#262626]'
+                    }`}
+                  >
+                    <div className={`col-span-4 min-w-0 ${isChild ? 'pl-5' : ''}`}>
+                      <div className="flex items-center gap-1.5">
+                        {!isChild && childCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleRow(card.id);
+                            }}
+                            className="rounded border border-[#3d3d3d] bg-[#2c2c2c] px-1.5 py-0.5 text-[10px] font-bold text-neutral-200"
+                          >
+                            {expanded ? '▼' : '▶'} {childCount}
+                          </button>
+                        )}
+                        {isChild && <span className="text-sky-400">└</span>}
+                        <span className="truncate font-bold text-white">{card.card_no}</span>
+                        <span className="rounded bg-[#2f2f2f] px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
+                          {pct}%
+                        </span>
+                      </div>
+                      <div className="truncate text-[11px] text-neutral-400">{card.description}</div>
+                    </div>
+
+                    <div className="col-span-2 text-[11px]">
+                      <div className="font-bold text-sky-200">{dateText}</div>
+                      <div className="text-[10px] text-neutral-400">{status}</div>
+                    </div>
+
+                    <div className="col-span-6">
+                      <div className="relative h-6 w-full overflow-hidden rounded-md bg-[#2b2b2b]">
+                        {hasDates ? (
+                          <div
+                            style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                            className="absolute top-0.5 flex h-5 overflow-hidden rounded"
+                          >
+                            {showSegmented ? (
+                              segments.map((seg, idx) => {
+                                const bg =
+                                  seg.status === 'Hold'
+                                    ? 'bg-amber-500 text-neutral-950'
+                                    : seg.status === 'QA대기'
+                                    ? 'bg-purple-500 text-white'
+                                    : 'bg-emerald-600 text-white';
+                                return (
+                                  <div
+                                    key={`${card.id}-seg-${idx}`}
+                                    style={{ width: `${seg.widthPct}%` }}
+                                    title={`${seg.label}${seg.reason ? ` · ${seg.reason}` : ''}`}
+                                    className={`flex h-full items-center justify-center truncate px-1 text-[10px] font-bold ${bg}`}
+                                  >
+                                    {idx === 0 ? `${dateText} · ${pct}%` : seg.status}
+                                  </div>
+                                );
+                              })
+                            ) : (
+                              <div className="flex h-full w-full items-center justify-between bg-sky-600 px-2 text-[10px] font-bold text-white">
+                                <span className="truncate">{dateText}</span>
+                                <span className="ml-1 shrink-0">{pct}%</span>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="flex h-full items-center px-2 text-[10px] text-neutral-500">
+                            날짜 미입력
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {pickedRow && (
+          <section className="rounded-xl border border-[#2f2f2f] bg-[#202020] p-4 text-xs">
+            <div className="font-bold text-white">
+              [{pickedRow.card.card_no}] {pickedRow.card.description} ({pickedRow.dateText})
+            </div>
+            {pickedRow.status === 'Closed' ? (
+              <div className="mt-2 space-y-1.5">
+                <div className="font-bold text-amber-300">완료 후 지연 원인 요약</div>
+                {pickedRow.delays.length === 0 ? (
+                  <p className="text-neutral-400">지연/대기 사유 기록이 없습니다.</p>
+                ) : (
+                  pickedRow.delays.map((d) => (
+                    <div
+                      key={d.id}
+                      className="rounded-lg border border-[#333] bg-[#181818] px-3 py-2 text-neutral-200"
+                    >
+                      <span className="font-bold text-amber-400">
+                        [{d.status} · {d.tag}]
+                      </span>{' '}
+                      {d.reason}
+                    </div>
+                  ))
+                )}
+              </div>
+            ) : (
+              <p className="mt-1.5 text-neutral-400">
+                Closed 완료 후 Hold / QA대기 구간 색 분절 및 지연 원인이 표시됩니다.
+              </p>
+            )}
+          </section>
+        )}
+      </main>
+    </div>
+  );
 }
 
 export default function App() {
-  const isGanttView = useMemo(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('view') === 'gantt';
+  const params = useMemo(
+    () => new URLSearchParams(typeof window !== 'undefined' ? window.location.search : ''),
+    []
+  );
+  const isGanttWindow = params.get('view') === 'gantt';
+  const paramAircraft = params.get('aircraft');
+
+  const [aircraftList, setAircraftList] = useState(() => {
+    const list = loadJson(STORAGE_AIRCRAFT_KEY, DEFAULT_AIRCRAFTS);
+    return Array.isArray(list) && list.length > 0 ? list : DEFAULT_AIRCRAFTS;
+  });
+
+  const [savedAssignees, setSavedAssignees] = useState(() => {
+    const list = loadJson(STORAGE_ASSIGNEES_KEY, null);
+    return Array.isArray(list) ? list : DEFAULT_ASSIGNEES;
+  });
+  const [showAssigneeModal, setShowAssigneeModal] = useState(false);
+  const [newAssigneeInput, setNewAssigneeInput] = useState('');
+
+  const [backups, setBackups] = useState(() => {
+    const list = loadJson(STORAGE_BACKUP_KEY, []);
+    return Array.isArray(list) ? list : [];
+  });
+
+  const [deletedTrash, setDeletedTrash] = useState(() => {
+    const list = loadJson(STORAGE_DELETED_TRASH_KEY, []);
+    return Array.isArray(list) ? list : [];
+  });
+  const [showTrashModal, setShowTrashModal] = useState(false);
+  const [restoringId, setRestoringId] = useState(null);
+
+  const [activeAircraft, setActiveAircraft] = useState(() => {
+    if (paramAircraft) return paramAircraft;
+    const list = loadJson(STORAGE_AIRCRAFT_KEY, DEFAULT_AIRCRAFTS);
+    return Array.isArray(list) && list.length > 0 ? list[0] : '1호기';
+  });
+  const [newAircraftName, setNewAircraftName] = useState('');
+
+  const [cards, setCards] = useState([]);
+  const [checklists, setChecklists] = useState({});
+  const [selectedCardIds, setSelectedCardIds] = useState([]);
+
+  const [showNewCardForm, setShowNewCardForm] = useState(false);
+  const [newCardForm, setNewCardForm] = useState(EMPTY_NEW_CARD);
+  const [creatingCard, setCreatingCard] = useState(false);
+
+  const [expandedParentIds, setExpandedParentIds] = useState({});
+  const [expandedChildIds, setExpandedChildIds] = useState({});
+
+  const [openDetailCardId, setOpenDetailCardId] = useState(null);
+
+  const [addingChildParentId, setAddingChildParentId] = useState(null);
+  const [inlineChildForm, setInlineChildForm] = useState(EMPTY_CHILD);
+
+  const [addingItemCardId, setAddingItemCardId] = useState(null);
+  const [inlineItemTitle, setInlineItemTitle] = useState('');
+  const [inlineItemCaution, setInlineItemCaution] = useState('');
+
+  const [zoneFilter, setZoneFilter] = useState('전체');
+  const [statusFilter, setStatusFilter] = useState('전체');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const [showQuickBulkModal, setShowQuickBulkModal] = useState(false);
+  const [quickBulkText, setQuickBulkText] = useState('');
+  const [quickBulkSubmitting, setQuickBulkSubmitting] = useState(false);
+
+  const [reasonModal, setReasonModal] = useState({
+    open: false,
+    card: null,
+    nextStatus: 'Hold',
+    tag: HOLD_REASON_OPTIONS[0],
+    reason: '',
+    date: todayStr(),
+  });
+
+  const [deleteModal, setDeleteModal] = useState({
+    open: false,
+    kind: 'multi_card',
+    card: null,
+    item: null,
+    selectedCards: [],
+    childCount: 0,
+    checklistCount: 0,
+    secondStepConfirmed: false,
+  });
+  const [deletingTarget, setDeletingTarget] = useState(false);
+
+  const [editForm, setEditForm] = useState({
+    card_no: '',
+    description: '',
+    assignee: '',
+    zone: 'Center Tank',
+    sta: '',
+    bl: '',
+    delay_tag: '없음',
+    delay_sub: '해당없음',
+    next_ac_improve: false,
+    actual_start: '',
+    hold_start: '',
+    close_date: '',
+    note: '',
+  });
+
+  const [loading, setLoading] = useState(true);
+  const [deletingAircraft, setDeletingAircraft] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [noticeMsg, setNoticeMsg] = useState('');
+  const [newChecklistTitle, setNewChecklistTitle] = useState('');
+
+  const assigneeOptions = useMemo(
+    () => [...savedAssignees].sort((a, b) => a.localeCompare(b, 'ko')),
+    [savedAssignees]
+  );
+
+  const handleAddAssignee = (e) => {
+    e.preventDefault();
+    const name = newAssigneeInput.trim();
+    if (!name) return;
+    if (savedAssignees.includes(name)) {
+      setErrorMsg(`'${name}' 담당자는 이미 목록에 있습니다.`);
+      return;
+    }
+    const next = [...savedAssignees, name];
+    setSavedAssignees(next);
+    saveJson(STORAGE_ASSIGNEES_KEY, next);
+    setNewAssigneeInput('');
+    setErrorMsg('');
+    setNoticeMsg(`담당자 '${name}'이(가) 목록에 추가되었습니다.`);
+  };
+
+  const handleDeleteAssignee = (targetName) => {
+    const next = savedAssignees.filter((name) => name !== targetName);
+    setSavedAssignees(next);
+    saveJson(STORAGE_ASSIGNEES_KEY, next);
+    setNoticeMsg(
+      `'${targetName}' 담당자가 목록에서 삭제되었습니다. (기존 카드의 담당자 이력은 그대로 유지됩니다)`
+    );
+  };
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return undefined;
+    const channel = new BroadcastChannel(GANTT_CHANNEL_NAME);
+
+    if (isGanttWindow) {
+      channel.onmessage = (e) => {
+        const msg = e.data;
+        if (!msg || msg.aircraftNo !== activeAircraft) return;
+        if (Array.isArray(msg.cards)) setCards(msg.cards);
+        if (msg.checklists) setChecklists(msg.checklists);
+      };
+      channel.postMessage({ type: 'REQUEST_SYNC', aircraftNo: activeAircraft });
+    } else {
+      channel.onmessage = (e) => {
+        const msg = e.data;
+        if (msg?.type === 'REQUEST_SYNC' && msg.aircraftNo === activeAircraft) {
+          channel.postMessage({
+            type: 'SYNC_DATA',
+            aircraftNo: activeAircraft,
+            cards,
+            checklists,
+          });
+        }
+      };
+      channel.postMessage({
+        type: 'SYNC_DATA',
+        aircraftNo: activeAircraft,
+        cards,
+        checklists,
+      });
+    }
+
+    return () => channel.close();
+  }, [isGanttWindow, activeAircraft, cards, checklists]);
+
+  const openGanttPopup = () => {
+    const url = `${window.location.pathname}?view=gantt&aircraft=${encodeURIComponent(
+      activeAircraft
+    )}`;
+    const win = window.open(
+      url,
+      `gantt_${activeAircraft}`,
+      'width=1280,height=800,menubar=no,toolbar=no,location=no,status=no'
+    );
+    if (!win) {
+      setErrorMsg('브라우저에서 팝업 차단이 되어 있을 수 있습니다. 팝업 허용 후 다시 눌러주세요.');
+    }
+  };
+
+  const toggleExpandParent = useCallback((id) => {
+    setExpandedParentIds((prev) => ({ ...prev, [id]: prev[id] === false ? true : false }));
   }, []);
 
-  const [aircraft, setAircraft] = useState('1호기');
-  const [cards, setCards] = useState([]);
-  const [logs, setLogs] = useState([]);
-  const [assignees, setAssignees] = useState(DEFAULT_ASSIGNEES);
-  const [newAssignee, setNewAssignee] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [toast, setToast] = useState('');
-
-  // 필터 및 펼침 상태
-  const [searchText, setSearchText] = useState('');
-  const [statusFilter, setStatusFilter] = useState('ALL');
-  const [onlyOpenCdf, setOnlyOpenCdf] = useState(false);
-  const [expandedCardIds, setExpandedCardIds] = useState({});
-  const [showTrash, setShowTrash] = useState(false);
-  const [showBulkBox, setShowBulkBox] = useState(false);
-  const [bulkInput, setBulkInput] = useState('');
-  const [bulkPreview, setBulkPreview] = useState([]);
-
-  // CDF 생성 모달 상태
-  const [cdfModalOpen, setCdfModalOpen] = useState(false);
-  const [cdfTargetParentId, setCdfTargetParentId] = useState('');
-  const [cdfNoInput, setCdfNoInput] = useState('');
-  const [cdfTitleInput, setCdfTitleInput] = useState('');
-  const [cdfAssigneeInput, setCdfAssigneeInput] = useState('차성민');
-
-  // 하위 카드(R01/R02 또는 일반 하위카드) 등록 모달 상태
-  const [subModalOpen, setSubModalOpen] = useState(false);
-  const [subParentCard, setSubParentCard] = useState(null);
-  const [subCardNoInput, setSubCardNoInput] = useState('');
-  const [subTitleInput, setSubTitleInput] = useState('');
-  const [subTypeInput, setSubTypeInput] = useState('R');
-  const [subAssigneeInput, setSubAssigneeInput] = useState('작업자A');
-
-  // Hold 사유 모달 상태
-  const [holdModal, setHoldModal] = useState(null); // { cardId, reason, detail }
-
-  // Op. 970 / Closed 종결 확인 모달 상태
-  const [closeGuardModal, setCloseGuardModal] = useState(null);
-  // { cardId, nextStatus, unclosedItems: [], cdfNumbers: [] }
-
-  // 체크리스트 새 항목 입력
-  const [newChecklistText, setNewChecklistText] = useState({});
-
-  const showToast = (msg) => {
-    setToast(msg);
-    window.clearTimeout(window.__p2fToastTimer);
-    window.__p2fToastTimer = window.setTimeout(() => setToast(''), 2800);
-  };
-
-  const writeLog = async (targetCard, actionType, detail) => {
-    const entry = {
-      id: makeId('log'),
-      aircraft: targetCard?.aircraft || aircraft,
-      card_id: targetCard?.id || null,
-      card_no: targetCard?.card_no || '',
-      action_type: actionType,
-      detail,
-      actor: targetCard?.assignee || '차성민',
-      created_at: nowIso(),
-    };
-    setLogs((prev) => [entry, ...prev]);
-
-    if (supabase) {
-      try {
-        await supabase.from('activity_logs').insert([entry]);
-      } catch {
-        // DB 테이블 미구성 시 로컬 상태 유지
-      }
-    }
-  };
-
-  // 초기 데이터 로드
-  useEffect(() => {
-    let active = true;
-    async function loadAll() {
-      setLoading(true);
-      const localKey = `p2f_cards_${aircraft}`;
-      const logKey = `p2f_logs_${aircraft}`;
-
-      if (supabase) {
-        try {
-          const { data: dbCards, error } = await supabase
-            .from('job_cards')
-            .select('*')
-            .eq('aircraft', aircraft)
-            .order('sort_order', { ascending: true });
-
-          if (!error && dbCards && dbCards.length > 0) {
-            let checklistMap = {};
-            try {
-              const { data: chkRows } = await supabase
-                .from('card_checklist_items')
-                .select('*');
-              if (chkRows) {
-                for (const row of chkRows) {
-                  checklistMap[row.card_id] = checklistMap[row.card_id] || [];
-                  checklistMap[row.card_id].push({
-                    id: row.id,
-                    text: row.title || row.text || '',
-                    done: Boolean(row.is_done ?? row.done),
-                  });
-                }
-              }
-            } catch {
-              // 체크리스트 테이블 생략 가능
-            }
-
-            if (active) {
-              const merged = dbCards.map((c) => ({
-                ...c,
-                status: normalizeStatus(c.status),
-                card_type: detectCardType(c),
-                checklist: checklistMap[c.id] || c.checklist || [],
-              }));
-              setCards(merged);
-              setLoading(false);
-              return;
-            }
-          }
-        } catch {
-          // 폴백으로 진행
-        }
-      }
-
-      if (active) {
-        const saved = localStorage.getItem(localKey);
-        if (saved) {
-          try {
-            setCards(JSON.parse(saved));
-          } catch {
-            setCards(seedCards(aircraft));
-          }
-        } else {
-          setCards(seedCards(aircraft));
-        }
-
-        const savedLogs = localStorage.getItem(logKey);
-        if (savedLogs) {
-          try {
-            setLogs(JSON.parse(savedLogs));
-          } catch {
-            setLogs([]);
-          }
-        }
-        setLoading(false);
-      }
-    }
-
-    loadAll();
-    return () => {
-      active = false;
-    };
-  }, [aircraft]);
-
-  // 로컬 백업 동기화
-  useEffect(() => {
-    if (!loading) {
-      localStorage.setItem(`p2f_cards_${aircraft}`, JSON.stringify(cards));
-    }
-  }, [cards, aircraft, loading]);
-
-  useEffect(() => {
-    if (!loading) {
-      localStorage.setItem(`p2f_logs_${aircraft}`, JSON.stringify(logs));
-    }
-  }, [logs, aircraft, loading]);
-
-  // 크로스 탭/간트뷰 동기화
-  useEffect(() => {
-    const onStorage = (e) => {
-      if (e.key === `p2f_cards_${aircraft}` && e.newValue) {
-        try {
-          setCards(JSON.parse(e.newValue));
-        } catch {
-          // 무시
-        }
-      }
-    };
-    window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, [aircraft]);
-
-  const activeCards = useMemo(
-    () =>
-      cards
-        .filter((c) => !c.deleted_at)
-        .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)),
-    [cards]
+  const isParentExpanded = useCallback(
+    (id) => expandedParentIds[id] !== false,
+    [expandedParentIds]
   );
 
-  const trashedCards = useMemo(
-    () => cards.filter((c) => Boolean(c.deleted_at)),
-    [cards]
-  );
+  const toggleExpandChild = useCallback((id) => {
+    setExpandedChildIds((prev) => ({ ...prev, [id]: prev[id] === false ? true : false }));
+  }, []);
 
-  // 특정 카드의 자손(하위 CDF, R01/R02 등) 수집
-  const getDescendants = (parentId) => {
-    const result = [];
-    const direct = activeCards.filter((c) => c.parent_card_id === parentId);
-    for (const child of direct) {
-      result.push(child);
-      result.push(...getDescendants(child.id));
-    }
-    return result;
+  const isChildExpanded = useCallback((id) => expandedChildIds[id] !== false, [expandedChildIds]);
+
+  const handleToggleDetailDrawer = (cardId) => {
+    setOpenDetailCardId((prev) => (prev === cardId ? null : cardId));
   };
 
-  // 특정 카드에 연결된 CDF 목록 조회
-  const getLinkedCdfs = (card) => {
-    const list = [];
-    if (detectCardType(card) === 'CDF') {
-      list.push(card);
-    }
-    for (const desc of getDescendants(card.id)) {
-      if (detectCardType(desc) === 'CDF') {
-        list.push(desc);
-      }
-    }
-    return list;
-  };
-
-  // Op. 970 기입용 CDF 번호 문자열 생성
-  const getOp970CdfNumbers = (card) => {
-    const cdfs = getLinkedCdfs(card);
-    return cdfs
-      .map((c) => (c.cdf_no || c.card_no || '').trim())
-      .filter(Boolean);
-  };
-
-  // 미종결 하위 CDF / R카드 확인
-  const getUnclosedDescendants = (cardId) => {
-    return getDescendants(cardId).filter((d) => d.status !== 'Closed');
-  };
-
-  // 최상위(루트) 카드: SM 카드이거나, 부모가 없는 R/CDF 카드
-  const rootCards = useMemo(() => {
-    const idSet = new Set(activeCards.map((c) => c.id));
-    return activeCards.filter(
-      (c) => !c.parent_card_id || !idSet.has(c.parent_card_id)
+  const toggleSelectCard = useCallback((cardId) => {
+    setSelectedCardIds((prev) =>
+      prev.includes(cardId) ? prev.filter((id) => id !== cardId) : [...prev, cardId]
     );
-  }, [activeCards]);
+  }, []);
 
-  // 검색/필터 적용
-  const filteredRootCards = useMemo(() => {
-    const q = searchText.trim().toLowerCase();
-    return rootCards.filter((root) => {
-      const descList = getDescendants(root.id);
-      const group = [root, ...descList];
-
-      if (onlyOpenCdf) {
-        const hasOpenCdf = group.some(
-          (item) => detectCardType(item) === 'CDF' && item.status !== 'Closed'
-        );
-        if (!hasOpenCdf) return false;
-      }
-
-      if (statusFilter !== 'ALL') {
-        const matchesStatus = group.some((item) => item.status === statusFilter);
-        if (!matchesStatus) return false;
-      }
-
-      if (q) {
-        const hay = group
-          .map(
-            (item) =>
-              `${item.card_no || ''} ${item.cdf_no || ''} ${item.title || ''} ${
-                item.zone || ''
-              } ${item.sta || ''} ${item.bl || ''} ${item.assignee || ''} ${
-                item.notes || ''
-              }`
-          )
-          .join(' ')
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-
-      return true;
+  const pushDeletedSnapshot = (entry) => {
+    setDeletedTrash((prev) => {
+      const next = [entry, ...prev].slice(0, MAX_TRASH_ITEMS);
+      saveJson(STORAGE_DELETED_TRASH_KEY, next);
+      return next;
     });
-  }, [rootCards, activeCards, searchText, statusFilter, onlyOpenCdf]);
+  };
 
-  const persistCardUpsert = async (cardObj) => {
-    if (!supabase) return;
+  const openSelectedCardsDeleteModal = () => {
+    if (selectedCardIds.length === 0) return;
+    const selectedSet = new Set(selectedCardIds);
+    const chosenCards = cards.filter((c) => selectedSet.has(c.id));
+    if (chosenCards.length === 0) return;
+
+    const expandedIdSet = new Set(selectedSet);
+    let extraChildCount = 0;
+    for (const c of chosenCards) {
+      if (!c.parent_id) {
+        const kids = cards.filter((k) => k.parent_id === c.id);
+        for (const k of kids) {
+          if (!expandedIdSet.has(k.id)) {
+            expandedIdSet.add(k.id);
+            extraChildCount += 1;
+          }
+        }
+      }
+    }
+
+    const totalChecklistCount = Array.from(expandedIdSet).reduce(
+      (sum, id) => sum + (checklists[id]?.length || 0),
+      0
+    );
+
+    setErrorMsg('');
+    setNoticeMsg('');
+    setDeleteModal({
+      open: true,
+      kind: 'multi_card',
+      card: null,
+      item: null,
+      selectedCards: chosenCards,
+      childCount: extraChildCount,
+      checklistCount: totalChecklistCount,
+      secondStepConfirmed: false,
+    });
+  };
+
+  const openDeleteChecklistModal = (targetCard, targetItem) => {
+    setErrorMsg('');
+    setNoticeMsg('');
+    setDeleteModal({
+      open: true,
+      kind: 'checklist',
+      card: targetCard,
+      item: targetItem,
+      selectedCards: [],
+      childCount: 0,
+      checklistCount: 1,
+      secondStepConfirmed: false,
+    });
+  };
+
+  const closeDeleteModal = () => {
+    if (deletingTarget) return;
+    setDeleteModal({
+      open: false,
+      kind: 'multi_card',
+      card: null,
+      item: null,
+      selectedCards: [],
+      childCount: 0,
+      checklistCount: 0,
+      secondStepConfirmed: false,
+    });
+  };
+
+  const writeLog = useCallback(
+    async ({ cardId = null, cardNo, actionType, detail, actor = '현장작업자' }) => {
+      const { error } = await supabase.from('activity_logs').insert([
+        {
+          aircraft_no: activeAircraft,
+          card_id: cardId,
+          card_no: cardNo,
+          action_type: actionType,
+          detail,
+          actor,
+        },
+      ]);
+      if (error) {
+        console.warn('activity_logs 기록 실패:', error.message);
+      }
+    },
+    [activeAircraft]
+  );
+
+  const loadAircraftWorkspace = useCallback(async (aircraftNo) => {
+    setLoading(true);
+    setErrorMsg('');
+
     try {
-      const payload = {
-        id: cardObj.id,
-        aircraft: cardObj.aircraft,
-        card_no: cardObj.card_no,
-        card_type: cardObj.card_type || detectCardType(cardObj),
-        parent_card_id: cardObj.parent_card_id || null,
-        cdf_no: cardObj.cdf_no || '',
-        title: cardObj.title,
-        zone: cardObj.zone || '',
-        sta: cardObj.sta || '',
-        bl: cardObj.bl || '',
-        opr: cardObj.opr || '',
-        status: cardObj.status,
-        hold_reason: cardObj.hold_reason || '',
-        assignee: cardObj.assignee || '',
-        actual_start: cardObj.actual_start || null,
-        next_ac_improve: Boolean(cardObj.next_ac_improve),
-        notes: cardObj.notes || '',
-        sort_order: cardObj.sort_order ?? 0,
-        deleted_at: cardObj.deleted_at || null,
-      };
-      await supabase.from('job_cards').upsert([payload]);
-    } catch {
-      // 추가 컬럼 미존재 시 기본 컬럼으로 재시도
-      try {
-        await supabase.from('job_cards').upsert([
+      const { data: allAircraftRows } = await supabase.from('job_cards').select('aircraft_no');
+
+      if (allAircraftRows && allAircraftRows.length > 0) {
+        const dbAircrafts = allAircraftRows.map((r) => r.aircraft_no);
+        setAircraftList((prev) => {
+          const merged = Array.from(
+            new Set([...DEFAULT_AIRCRAFTS, ...prev, ...dbAircrafts].filter(Boolean))
+          );
+          saveJson(STORAGE_AIRCRAFT_KEY, merged);
+          return merged;
+        });
+      }
+
+      const { data: cardRows, error: cardError } = await supabase
+        .from('job_cards')
+        .select('*')
+        .eq('aircraft_no', aircraftNo)
+        .order('sort_order', { ascending: true })
+        .order('card_no', { ascending: true });
+
+      if (cardError) throw cardError;
+
+      const currentCards = cardRows || [];
+      setCards(currentCards);
+
+      const cardIds = currentCards.map((c) => c.id);
+      if (cardIds.length > 0) {
+        const { data: itemRows, error: itemError } = await supabase
+          .from('card_checklist_items')
+          .select('*')
+          .in('card_id', cardIds)
+          .order('sort_order', { ascending: true })
+          .order('created_at', { ascending: true });
+
+        if (itemError) throw itemError;
+
+        const grouped = {};
+        for (const item of itemRows || []) {
+          if (!grouped[item.card_id]) grouped[item.card_id] = [];
+          grouped[item.card_id].push(item);
+        }
+        setChecklists(grouped);
+      } else {
+        setChecklists({});
+      }
+    } catch (err) {
+      console.error('워크스페이스 로드 오류:', err);
+      setErrorMsg(err.message || '데이터를 불러오는 중 오류가 발생했습니다.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const handleConfirmDelete = async (e) => {
+    e.preventDefault();
+    if (deletingTarget) return;
+
+    if (!deleteModal.secondStepConfirmed) {
+      setDeleteModal((prev) => ({ ...prev, secondStepConfirmed: true }));
+      return;
+    }
+
+    setDeletingTarget(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      if (deleteModal.kind === 'multi_card' && Array.isArray(deleteModal.selectedCards)) {
+        const chosenCards = deleteModal.selectedCards;
+        if (chosenCards.length === 0) return;
+
+        const targetMap = new Map();
+        for (const c of chosenCards) {
+          targetMap.set(c.id, c);
+          if (!c.parent_id) {
+            for (const kid of cards) {
+              if (kid.parent_id === c.id && !targetMap.has(kid.id)) {
+                targetMap.set(kid.id, kid);
+              }
+            }
+          }
+        }
+
+        const allToDelete = Array.from(targetMap.values());
+        const idsToDelete = allToDelete.map((c) => c.id);
+        const childOnlyToDelete = allToDelete.filter((c) => !!c.parent_id);
+        const mainOnlyToDelete = allToDelete.filter((c) => !c.parent_id);
+
+        const snapshotItems = [];
+        for (const id of idsToDelete) {
+          for (const it of checklists[id] || []) {
+            snapshotItems.push(it);
+          }
+        }
+
+        const parentCardNoMap = {};
+        for (const c of allToDelete) {
+          if (c.parent_id) {
+            const pRec = cards.find((p) => p.id === c.parent_id);
+            if (pRec?.card_no) {
+              parentCardNoMap[c.id] = pRec.card_no;
+            }
+          }
+        }
+
+        const { error: itemDelErr } = await supabase
+          .from('card_checklist_items')
+          .delete()
+          .in('card_id', idsToDelete);
+        if (itemDelErr) throw itemDelErr;
+
+        if (childOnlyToDelete.length > 0) {
+          const { error: chErr } = await supabase
+            .from('job_cards')
+            .delete()
+            .in(
+              'id',
+              childOnlyToDelete.map((c) => c.id)
+            )
+            .eq('aircraft_no', activeAircraft);
+          if (chErr) throw chErr;
+        }
+
+        if (mainOnlyToDelete.length > 0) {
+          const { error: mnErr } = await supabase
+            .from('job_cards')
+            .delete()
+            .in(
+              'id',
+              mainOnlyToDelete.map((c) => c.id)
+            )
+            .eq('aircraft_no', activeAircraft);
+          if (mnErr) throw mnErr;
+        }
+
+        pushDeletedSnapshot({
+          id: `trash_multi_${Date.now()}`,
+          deleted_at: new Date().toISOString(),
+          aircraft_no: activeAircraft,
+          kind: 'multi_cards',
+          label: `선택 카드 ${chosenCards.length}개 삭제 (총 ${allToDelete.length}개 카드 · 세부항목 ${snapshotItems.length}건)`,
+          cards: allToDelete,
+          parent_card_no_map: parentCardNoMap,
+          checklist_items: snapshotItems,
+        });
+
+        const removedSet = new Set(idsToDelete);
+        setCards((prev) => prev.filter((c) => !removedSet.has(c.id)));
+        setSelectedCardIds((prev) => prev.filter((id) => !removedSet.has(id)));
+        setChecklists((prev) => {
+          const next = { ...prev };
+          for (const id of idsToDelete) {
+            delete next[id];
+          }
+          return next;
+        });
+
+        if (removedSet.has(openDetailCardId)) {
+          setOpenDetailCardId(null);
+        }
+
+        await writeLog({
+          cardNo: chosenCards[0]?.card_no || 'MULTI-DEL',
+          actionType: 'STATUS',
+          detail: `${activeAircraft} 선택 카드 ${chosenCards.length}개 삭제 (총 ${allToDelete.length}건)`,
+        });
+
+        setNoticeMsg(
+          `선택한 카드 ${chosenCards.length}개가 삭제되었습니다. (상단 [삭제 복구]에서 되돌릴 수 있습니다)`
+        );
+        closeDeleteModal();
+        return;
+      }
+
+      if (deleteModal.kind === 'checklist' && deleteModal.card && deleteModal.item) {
+        const targetCard = deleteModal.card;
+        const targetItem = deleteModal.item;
+
+        const { error: itemErr } = await supabase
+          .from('card_checklist_items')
+          .delete()
+          .eq('id', targetItem.id);
+        if (itemErr) throw itemErr;
+
+        pushDeletedSnapshot({
+          id: `trash_${Date.now()}`,
+          deleted_at: new Date().toISOString(),
+          aircraft_no: activeAircraft,
+          kind: 'checklist',
+          label: `[${targetCard.card_no}] 세부항목: ${targetItem.title}`,
+          card_no: targetCard.card_no,
+          card_id: targetCard.id,
+          item: targetItem,
+        });
+
+        setChecklists((prev) => ({
+          ...prev,
+          [targetCard.id]: (prev[targetCard.id] || []).filter((i) => i.id !== targetItem.id),
+        }));
+
+        await writeLog({
+          cardId: targetCard.id,
+          cardNo: targetCard.card_no,
+          actionType: 'CHECKLIST',
+          detail: `세부항목 삭제: ${targetItem.title}`,
+          actor: targetCard.assignee || '현장작업자',
+        });
+
+        setNoticeMsg(
+          `[${targetCard.card_no}] 세부항목 '${targetItem.title}'이 삭제되었습니다. (상단 [삭제 복구]에서 되돌릴 수 있습니다)`
+        );
+        closeDeleteModal();
+      }
+    } catch (err) {
+      console.error('삭제 처리 오류:', err);
+      setErrorMsg(err.message || '삭제 중 오류가 발생했습니다.');
+    } finally {
+      setDeletingTarget(false);
+    }
+  };
+
+  const handleRestoreTrashEntry = async (entry) => {
+    if (!entry || restoringId) return;
+    setRestoringId(entry.id);
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      if (entry.kind === 'multi_cards') {
+        const targetAc = entry.aircraft_no || activeAircraft;
+        const oldCards = Array.isArray(entry.cards) ? entry.cards : [];
+        const oldItems = Array.isArray(entry.checklist_items) ? entry.checklist_items : [];
+        const parentNoMap = entry.parent_card_no_map || {};
+
+        const oldToNewCardId = new Map();
+        const oldParents = oldCards.filter((c) => !c.parent_id);
+        const oldChildren = oldCards.filter((c) => !!c.parent_id);
+
+        for (const p of oldParents) {
+          const { id: oldId, created_at: _c, updated_at: _u, ...payload } = p;
+          const { data: insertedP, error: pErr } = await supabase
+            .from('job_cards')
+            .insert([{ ...payload, aircraft_no: targetAc, parent_id: null }])
+            .select()
+            .single();
+          if (pErr) throw pErr;
+          oldToNewCardId.set(oldId, insertedP.id);
+        }
+
+        for (const ch of oldChildren) {
+          const {
+            id: oldId,
+            created_at: _c,
+            updated_at: _u,
+            parent_id: oldParentId,
+            ...payload
+          } = ch;
+
+          const savedParentNo = parentNoMap[oldId] || '';
+          const existingParentInState =
+            cards.find((c) => c.id === oldParentId) ||
+            (savedParentNo
+              ? cards.find(
+                  (c) =>
+                    !c.parent_id &&
+                    String(c.card_no || '').trim().toUpperCase() ===
+                      String(savedParentNo).trim().toUpperCase()
+                )
+              : null);
+
+          const resolvedParentId =
+            oldToNewCardId.get(oldParentId) || existingParentInState?.id || null;
+
+          const { data: insertedC, error: cErr } = await supabase
+            .from('job_cards')
+            .insert([{ ...payload, aircraft_no: targetAc, parent_id: resolvedParentId }])
+            .select()
+            .single();
+          if (cErr) throw cErr;
+          oldToNewCardId.set(oldId, insertedC.id);
+        }
+
+        const itemPayloads = [];
+        for (const it of oldItems) {
+          const newCardId = oldToNewCardId.get(it.card_id);
+          if (!newCardId) continue;
+          const { id: _itId, created_at: _itCreated, ...restItem } = it;
+          itemPayloads.push({
+            ...restItem,
+            card_id: newCardId,
+          });
+        }
+
+        if (itemPayloads.length > 0) {
+          const { error: itErr } = await supabase
+            .from('card_checklist_items')
+            .insert(itemPayloads);
+          if (itErr) throw itErr;
+        }
+
+        await writeLog({
+          cardNo: 'RESTORE-MULTI',
+          actionType: 'STATUS',
+          detail: `${targetAc} 선택 삭제 카드 복구 (${oldCards.length}건)`,
+        });
+      } else if (entry.kind === 'checklist') {
+        const targetCard =
+          cards.find((c) => c.id === entry.card_id) ||
+          cards.find(
+            (c) =>
+              String(c.card_no || '').trim().toUpperCase() ===
+              String(entry.card_no || '').trim().toUpperCase()
+          );
+
+        if (!targetCard) {
+          throw new Error(
+            `대상 카드 [${entry.card_no}]가 현재 존재하지 않습니다. 상위/하위 카드를 먼저 복구해 주세요.`
+          );
+        }
+
+        const { id: _oldId, created_at: _oldCreated, ...itemPayload } = entry.item;
+        const { error: insErr } = await supabase.from('card_checklist_items').insert([
           {
-            id: cardObj.id,
-            aircraft: cardObj.aircraft,
-            card_no: cardObj.card_no,
-            title: cardObj.title,
-            status: cardObj.status,
-            assignee: cardObj.assignee || '',
-            notes: cardObj.notes || '',
-            sort_order: cardObj.sort_order ?? 0,
-            deleted_at: cardObj.deleted_at || null,
+            ...itemPayload,
+            card_id: targetCard.id,
           },
         ]);
+        if (insErr) throw insErr;
+
+        await writeLog({
+          cardId: targetCard.id,
+          cardNo: targetCard.card_no,
+          actionType: 'CHECKLIST',
+          detail: `세부항목 복구: ${entry.item.title}`,
+        });
+      }
+
+      setDeletedTrash((prev) => {
+        const next = prev.filter((t) => t.id !== entry.id);
+        saveJson(STORAGE_DELETED_TRASH_KEY, next);
+        return next;
+      });
+
+      await loadAircraftWorkspace(activeAircraft);
+      setNoticeMsg(`복구 완료: ${entry.label}`);
+    } catch (err) {
+      console.error('복구 오류:', err);
+      setErrorMsg(err.message || '삭제 항목 복구 중 오류가 발생했습니다.');
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
+  const handleAddAircraft = (e) => {
+    e.preventDefault();
+    const name = newAircraftName.trim();
+    if (!name) return;
+    const next = Array.from(new Set([...aircraftList, name]));
+    setAircraftList(next);
+    saveJson(STORAGE_AIRCRAFT_KEY, next);
+    setActiveAircraft(name);
+    setNewAircraftName('');
+    setNoticeMsg(`'${name}' 작업창이 추가되었습니다.`);
+  };
+
+  const handleDeleteAircraft = async (target) => {
+    if (DEFAULT_AIRCRAFTS.includes(target)) return;
+    if (!window.confirm(`'${target}' 작업창을 삭제하시겠습니까? 삭제 직전 백업이 자동 저장됩니다.`))
+      return;
+
+    setDeletingAircraft(true);
+    setErrorMsg('');
+    try {
+      const { data: targetCards, error: cardErr } = await supabase
+        .from('job_cards')
+        .select('*')
+        .eq('aircraft_no', target);
+      if (cardErr) throw cardErr;
+
+      const cardIds = (targetCards || []).map((c) => c.id);
+      let targetItems = [];
+      if (cardIds.length > 0) {
+        const { data: itemRows } = await supabase
+          .from('card_checklist_items')
+          .select('*')
+          .in('card_id', cardIds);
+        targetItems = itemRows || [];
+      }
+
+      const snapshot = {
+        id: `${Date.now()}`,
+        aircraft_no: target,
+        saved_at: new Date().toISOString(),
+        card_count: (targetCards || []).length,
+        data: { cards: targetCards || [], checklist_items: targetItems },
+      };
+      const nextBackups = [snapshot, ...backups].slice(0, MAX_LOCAL_BACKUPS);
+      setBackups(nextBackups);
+      saveJson(STORAGE_BACKUP_KEY, nextBackups);
+
+      await supabase.from('job_cards').delete().eq('aircraft_no', target);
+
+      try {
+        await supabase.from('activity_logs').delete().eq('aircraft_no', target);
       } catch {
-        // 무시
+        // 로그 테이블 스키마 차이로 인한 삭제 중단은 무시
+      }
+
+      const remaining = aircraftList.filter((ac) => ac !== target);
+      const finalList = remaining.length > 0 ? remaining : DEFAULT_AIRCRAFTS;
+      setAircraftList(finalList);
+      saveJson(STORAGE_AIRCRAFT_KEY, finalList);
+
+      if (activeAircraft === target) {
+        setActiveAircraft(finalList[0]);
+      }
+      setNoticeMsg(`'${target}' 작업창이 삭제되었습니다.`);
+    } catch (err) {
+      console.error('작업창 삭제 오류:', err);
+      setErrorMsg(err.message || '삭제 중 오류가 발생했습니다.');
+    } finally {
+      setDeletingAircraft(false);
+    }
+  };
+
+  useEffect(() => {
+    setZoneFilter('전체');
+    setStatusFilter('전체');
+    setSearchQuery('');
+    setSelectedCardIds([]);
+    setOpenDetailCardId(null);
+    setShowNewCardForm(false);
+    setAddingChildParentId(null);
+    setAddingItemCardId(null);
+    loadAircraftWorkspace(activeAircraft);
+  }, [activeAircraft, loadAircraftWorkspace]);
+
+  const activeDetailCard = useMemo(
+    () => cards.find((c) => c.id === openDetailCardId) || null,
+    [cards, openDetailCardId]
+  );
+
+  useEffect(() => {
+    if (!activeDetailCard) return;
+    setEditForm({
+      card_no: activeDetailCard.card_no || '',
+      description: activeDetailCard.description || '',
+      assignee: activeDetailCard.assignee || '',
+      zone: activeDetailCard.zone || 'Center Tank',
+      sta: activeDetailCard.sta || '',
+      bl: activeDetailCard.bl || '',
+      delay_tag: activeDetailCard.delay_tag || '없음',
+      delay_sub: activeDetailCard.delay_sub || '해당없음',
+      next_ac_improve: !!activeDetailCard.next_ac_improve,
+      actual_start: activeDetailCard.actual_start || '',
+      hold_start: activeDetailCard.hold_start || '',
+      close_date: activeDetailCard.close_date || '',
+      note: activeDetailCard.note || '',
+    });
+  }, [activeDetailCard]);
+
+  const { mainCards, childrenByParent } = useMemo(() => {
+    const mains = cards.filter((c) => !c.parent_id).sort(sortCardsByOrder);
+    const byParent = {};
+    for (const c of cards) {
+      if (c.parent_id) {
+        if (!byParent[c.parent_id]) byParent[c.parent_id] = [];
+        byParent[c.parent_id].push(c);
       }
     }
-  };
-
-  // CDF 생성 모달 열기
-  const openCreateCdfModal = (parentId = '') => {
-    const defaultParent =
-      parentId || (rootCards[0] ? rootCards[0].id : '');
-    setCdfTargetParentId(defaultParent);
-    setCdfNoInput('');
-    setCdfTitleInput('');
-    setCdfAssigneeInput('차성민');
-    setCdfModalOpen(true);
-  };
-
-  // CDF 하위 카드 생성
-  const handleCreateCdf = async (e) => {
-    e.preventDefault();
-    if (!cdfTargetParentId) {
-      showToast('연계할 원본 카드를 선택해 주세요.');
-      return;
+    for (const pid of Object.keys(byParent)) {
+      byParent[pid].sort(sortCardsByOrder);
     }
-    const parent = activeCards.find((c) => c.id === cdfTargetParentId);
-    const cleanNo =
-      cdfNoInput.trim() || `CDF-${Math.floor(10000 + Math.random() * 90000)}`;
-    const cleanTitle =
-      cdfTitleInput.trim() || `${cleanNo} 이슈 조치 및 종결 확인`;
+    return { mainCards: mains, childrenByParent: byParent };
+  }, [cards]);
 
-    const maxOrder = cards.reduce((m, c) => Math.max(m, c.sort_order ?? 0), 0);
-    const newCdfCard = {
-      id: makeId('cdf'),
-      aircraft,
-      card_no: cleanNo,
-      card_type: 'CDF',
-      parent_card_id: cdfTargetParentId,
-      cdf_no: cleanNo,
-      title: cleanTitle,
-      zone: parent?.zone || '',
-      sta: parent?.sta || '',
-      bl: parent?.bl || '',
-      opr: parent?.opr || '010-990',
-      status: '진행중',
-      hold_reason: '',
-      assignee: cdfAssigneeInput || '차성민',
-      actual_start: todayStr(),
-      next_ac_improve: false,
-      notes: `연계 원본카드: ${parent?.card_no || cdfTargetParentId}`,
-      sort_order: maxOrder + 1,
-      deleted_at: null,
-      checklist: [
-        { id: makeId('chk'), text: `${cleanNo} 발행 확인 및 조치 수행`, done: false },
-        { id: makeId('chk'), text: '연계 R카드(R01/R02) 및 CDF 종결 확인', done: false },
-      ],
-    };
+  const handleMoveCardOrder = async (targetCard, direction) => {
+    if (!targetCard) return;
+    setErrorMsg('');
 
-    setCards((prev) => [...prev, newCdfCard]);
-    setExpandedCardIds((prev) => ({
-      ...prev,
-      [cdfTargetParentId]: true,
-      [newCdfCard.id]: true,
+    const siblings = targetCard.parent_id
+      ? childrenByParent[targetCard.parent_id] || []
+      : mainCards;
+
+    const currentIdx = siblings.findIndex((c) => c.id === targetCard.id);
+    if (currentIdx === -1) return;
+
+    const swapIdx = direction === 'up' ? currentIdx - 1 : currentIdx + 1;
+    if (swapIdx < 0 || swapIdx >= siblings.length) return;
+
+    const reordered = [...siblings];
+    const [moved] = reordered.splice(currentIdx, 1);
+    reordered.splice(swapIdx, 0, moved);
+
+    const updates = reordered.map((c, idx) => ({
+      id: c.id,
+      sort_order: idx + 1,
     }));
-    setCdfModalOpen(false);
-    await persistCardUpsert(newCdfCard);
-    await writeLog(
-      parent || newCdfCard,
-      'CDF_CREATE',
-      `[${parent?.card_no || ''}] 연계 ${cleanNo} 하위 카드 생성: ${cleanTitle}`
+
+    const orderMap = new Map(updates.map((u) => [u.id, u.sort_order]));
+    setCards((prev) =>
+      prev.map((c) => (orderMap.has(c.id) ? { ...c, sort_order: orderMap.get(c.id) } : c))
     );
-    showToast(`${cleanNo} 하위 CDF 카드가 생성되었습니다.`);
-  };
 
-  // 하위 카드(CDF 하위의 R01/R02 또는 원본 카드 하위의 초기 R01/하위카드) 모달 열기
-  const openCreateSubModal = (parentCard, suggestedType = 'R') => {
-    setSubParentCard(parentCard);
-    setSubTypeInput(suggestedType);
-    const baseCode = (parentCard.card_no || '').replace(/-CDF.*$/i, '');
-    const siblingCount = activeCards.filter(
-      (c) => c.parent_card_id === parentCard.id
-    ).length;
-    setSubCardNoInput(
-      suggestedType === 'R'
-        ? `${baseCode}-R0${siblingCount + 1}`
-        : `${baseCode}-SM${siblingCount + 1}`
-    );
-    setSubTitleInput('');
-    setSubAssigneeInput('작업자A');
-    setSubModalOpen(true);
-  };
+    const changed = updates.filter((u) => {
+      const orig = siblings.find((s) => s.id === u.id);
+      return (Number(orig?.sort_order) || 0) !== u.sort_order;
+    });
 
-  // 하위 카드 등록 처리
-  const handleCreateSubCard = async (e) => {
-    e.preventDefault();
-    if (!subParentCard) return;
-    const code =
-      subCardNoInput.trim() ||
-      `${subParentCard.card_no}-R0${
-        activeCards.filter((c) => c.parent_card_id === subParentCard.id).length +
-        1
-      }`;
-    const title = subTitleInput.trim() || '하위 작업카드 수행';
-    const maxOrder = cards.reduce((m, c) => Math.max(m, c.sort_order ?? 0), 0);
-
-    const newSub = {
-      id: makeId('sub'),
-      aircraft,
-      card_no: code,
-      card_type: subTypeInput,
-      parent_card_id: subParentCard.id,
-      cdf_no: '',
-      title,
-      zone: subParentCard.zone || '',
-      sta: subParentCard.sta || '',
-      bl: subParentCard.bl || '',
-      opr: subParentCard.opr || '',
-      status: '진행중',
-      hold_reason: '',
-      assignee: subAssigneeInput || '작업자A',
-      actual_start: todayStr(),
-      next_ac_improve: false,
-      notes: `상위카드(${subParentCard.card_no}) 하위 등록`,
-      sort_order: maxOrder + 1,
-      deleted_at: null,
-      checklist: [],
-    };
-
-    setCards((prev) => [...prev, newSub]);
-    setExpandedCardIds((prev) => ({
-      ...prev,
-      [subParentCard.id]: true,
-    }));
-    setSubModalOpen(false);
-    await persistCardUpsert(newSub);
-    await writeLog(
-      subParentCard,
-      'SUBCARD_CREATE',
-      `[${subParentCard.card_no}] 하위에 ${code} 카드 등록: ${title}`
-    );
-    showToast(`${code} 하위 카드가 등록되었습니다.`);
-  };
-
-  const applyStatusChange = async (cardId, nextStatus, holdReason = '') => {
-    const target = activeCards.find((c) => c.id === cardId);
-    if (!target) return;
-
-    const updated = {
-      ...target,
-      status: nextStatus,
-      hold_reason: nextStatus === 'Hold' ? holdReason : '',
-      actual_start:
-        nextStatus === '진행중' && !target.actual_start
-          ? todayStr()
-          : target.actual_start,
-    };
-
-    setCards((prev) => prev.map((c) => (c.id === cardId ? updated : c)));
-    await persistCardUpsert(updated);
-    await writeLog(
-      updated,
-      'STATUS_CHANGE',
-      `상태 변경: ${target.status} → ${nextStatus}${
-        holdReason ? ` (${holdReason})` : ''
-      }`
-    );
-    showToast(`${target.card_no} 상태가 [${nextStatus}]로 변경되었습니다.`);
-  };
-
-  // 상태 변경 요청 (Hold 사유 및 Op. 970 / 미종결 하위 CDF·R카드 확인)
-  const handleRequestStatusChange = (cardId, nextStatus) => {
-    const target = activeCards.find((c) => c.id === cardId);
-    if (!target || target.status === nextStatus) return;
-
-    if (nextStatus === 'Hold') {
-      setHoldModal({
-        cardId,
-        reason: target.hold_reason || HOLD_REASONS[0],
-        detail: '',
-      });
-      return;
-    }
-
-    if (nextStatus === 'Closed') {
-      const unclosed = getUnclosedDescendants(cardId);
-      const cdfNums = getOp970CdfNumbers(target);
-      if (unclosed.length > 0 || cdfNums.length > 0) {
-        setCloseGuardModal({
-          cardId,
-          cardNo: target.card_no,
-          nextStatus,
-          unclosedItems: unclosed.map(
-            (u) => `[${detectCardType(u)}] ${u.card_no} (${u.status})`
-          ),
-          cdfNumbers: cdfNums,
-        });
+    if (changed.length > 0) {
+      const results = await Promise.all(
+        changed.map((u) =>
+          supabase
+            .from('job_cards')
+            .update({ sort_order: u.sort_order, updated_at: new Date().toISOString() })
+            .eq('id', u.id)
+            .eq('aircraft_no', activeAircraft)
+        )
+      );
+      const firstErr = results.find((r) => r.error)?.error;
+      if (firstErr) {
+        setErrorMsg(firstErr.message || '카드 순서 저장 중 오류가 발생했습니다.');
+        await loadAircraftWorkspace(activeAircraft);
         return;
       }
     }
 
-    applyStatusChange(cardId, nextStatus);
+    setNoticeMsg(
+      `[${targetCard.card_no}] 순서가 ${direction === 'up' ? '위로' : '아래로'} 이동되었습니다.`
+    );
   };
 
-  // 체크리스트 토글
-  const toggleChecklistItem = async (cardId, itemId) => {
-    const target = activeCards.find((c) => c.id === cardId);
-    if (!target) return;
-    let toggledItem = null;
-    const nextList = (target.checklist || []).map((item) => {
-      if (item.id === itemId) {
-        toggledItem = { ...item, done: !item.done };
-        return toggledItem;
-      }
-      return item;
+  const handleCreateNewCard = async (e) => {
+    e.preventDefault();
+    if (creatingCard) return;
+    const cardNo = newCardForm.card_no.trim();
+    const desc = newCardForm.description.trim();
+    if (!cardNo || !desc) {
+      setErrorMsg('카드번호와 작업 내용을 입력해 주세요.');
+      return;
+    }
+
+    setCreatingCard(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      const nextOrder = Math.max(0, ...mainCards.map((c) => Number(c.sort_order) || 0)) + 1;
+      const cleanAssignee = newCardForm.assignee.trim();
+      const { data: inserted, error } = await supabase
+        .from('job_cards')
+        .insert([
+          {
+            aircraft_no: activeAircraft,
+            parent_id: null,
+            wbs: String(nextOrder),
+            zone: newCardForm.zone,
+            sta: newCardForm.sta.trim(),
+            bl: newCardForm.bl.trim(),
+            assignee: cleanAssignee,
+            card_no: cardNo,
+            description: desc,
+            status: '대기',
+            delay_tag: '없음',
+            delay_sub: '해당없음',
+            next_ac_improve: false,
+            status_history: [],
+            sort_order: nextOrder,
+          },
+        ])
+        .select()
+        .single();
+
+      if (error) throw error;
+
+      setCards((prev) => [...prev, inserted]);
+      setNewCardForm(EMPTY_NEW_CARD);
+      setShowNewCardForm(false);
+
+      await writeLog({
+        cardId: inserted.id,
+        cardNo: inserted.card_no,
+        actionType: 'STATUS',
+        detail: `${activeAircraft} 새 작업카드 등록 (${inserted.card_no})`,
+        actor: inserted.assignee || '현장작업자',
+      });
+
+      setNoticeMsg(`[${inserted.card_no}] 새 작업카드가 ${activeAircraft}에 등록되었습니다.`);
+    } catch (err) {
+      console.error('새 작업카드 등록 오류:', err);
+      setErrorMsg(err.message || '새 작업카드 등록 중 오류가 발생했습니다.');
+    } finally {
+      setCreatingCard(false);
+    }
+  };
+
+  const handleSaveCardDetails = async (e, targetCard) => {
+    e.preventDefault();
+    if (!targetCard) return;
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    const nextCardNo = editForm.card_no.trim();
+    const nextDescription = editForm.description.trim();
+    if (!nextCardNo || !nextDescription) {
+      setErrorMsg('카드번호(제목)와 작업 내용(서브제목)은 비워둘 수 없습니다.');
+      return;
+    }
+
+    const duplicateCard = cards.find(
+      (c) =>
+        c.id !== targetCard.id &&
+        String(c.card_no || '').trim().toUpperCase() === nextCardNo.toUpperCase()
+    );
+    if (duplicateCard) {
+      const proceed = window.confirm(
+        `현재 ${activeAircraft}에 동일한 카드번호 '${nextCardNo}'가 이미 존재합니다. 그래도 저장하시겠습니까?`
+      );
+      if (!proceed) return;
+    }
+
+    const cleanAssignee = editForm.assignee.trim();
+    const payload = {
+      card_no: nextCardNo,
+      description: nextDescription,
+      assignee: cleanAssignee,
+      zone: editForm.zone,
+      sta: editForm.sta.trim(),
+      bl: editForm.bl.trim(),
+      delay_tag: editForm.delay_tag,
+      delay_sub: editForm.delay_sub.trim() || '해당없음',
+      next_ac_improve: !!editForm.next_ac_improve,
+      actual_start: editForm.actual_start || null,
+      hold_start: editForm.hold_start || null,
+      close_date: editForm.close_date || null,
+      note: editForm.note,
+      updated_at: new Date().toISOString(),
+    };
+
+    const { error } = await supabase
+      .from('job_cards')
+      .update(payload)
+      .eq('id', targetCard.id)
+      .eq('aircraft_no', activeAircraft);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    setCards((prev) => prev.map((c) => (c.id === targetCard.id ? { ...c, ...payload } : c)));
+
+    const changedTitleInfo =
+      nextCardNo !== targetCard.card_no || nextDescription !== targetCard.description
+        ? `, 제목/내용 수정(${targetCard.card_no}→${nextCardNo})`
+        : '';
+
+    await writeLog({
+      cardId: targetCard.id,
+      cardNo: nextCardNo,
+      actionType: payload.delay_tag !== '없음' ? 'HOLD' : 'NOTE',
+      detail: `상세 저장 (담당:${payload.assignee || '-'}, 지연:${payload.delay_tag}${changedTitleInfo})`,
+      actor: payload.assignee || '현장작업자',
     });
 
-    const updated = { ...target, checklist: nextList };
-    setCards((prev) => prev.map((c) => (c.id === cardId ? updated : c)));
-    if (toggledItem) {
-      await writeLog(
-        updated,
-        'CHECKLIST',
-        `${toggledItem.done ? '체크 완료' : '체크 해제'}: ${toggledItem.text}`
+    setNoticeMsg(`[${nextCardNo}] 상세 정보 및 작업일이 저장되었습니다.`);
+  };
+
+  const handleQuickBulkSubmit = async (e) => {
+    e.preventDefault();
+    if (quickBulkSubmitting) return;
+
+    const lines = quickBulkText
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter((l) => l.trim().length > 0);
+
+    if (lines.length === 0) {
+      setErrorMsg('일괄 등록할 내용을 붙여넣어 주세요.');
+      return;
+    }
+
+    const rows =
+      lines[0].includes('카드번호') || lines[0].toLowerCase().includes('card_no')
+        ? lines.slice(1)
+        : lines;
+
+    if (rows.length === 0) {
+      setErrorMsg('입력된 데이터 행이 없습니다.');
+      return;
+    }
+
+    if (
+      !window.confirm(
+        `[${activeAircraft}] 총 ${rows.length}개 행을 일괄 등록/업데이트하시겠습니까?`
+      )
+    ) {
+      return;
+    }
+
+    setQuickBulkSubmitting(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      const cardMap = new Map();
+      for (const c of cards) {
+        cardMap.set(String(c.card_no || '').trim().toUpperCase(), c);
+      }
+
+      // 8열 포맷: 카드번호 | 구분(마스터/하위/별도) | 상위카드 | Zone | STA | BL | Opr | 내용
+      const parsedRows = rows.map((line) => {
+        const cols = splitBulkLine(line);
+        const card_no = (cols[0] || '').trim();
+        const card_type = (cols[1] || '마스터').trim();
+        const parent_card_no = (cols[2] || '').trim();
+        const zoneRaw = (cols[3] || 'Center Tank').trim();
+        const zone = CARD_ZONE_OPTIONS.includes(zoneRaw) ? zoneRaw : 'Center Tank';
+        const sta = (cols[4] || '').trim();
+        const bl = (cols[5] || '').trim();
+        const opr = (cols[6] || '').trim();
+        const content = cols.slice(7).join(' | ').trim();
+
+        return { card_no, card_type, parent_card_no, zone, sta, bl, opr, content };
+      });
+
+      // Opr이 비어 있는 행의 내용 -> 해당 카드의 서브제목(description)으로 수집
+      const descByCardKey = new Map();
+      for (const r of parsedRows) {
+        if (r.card_no && !r.opr && r.content) {
+          descByCardKey.set(r.card_no.toUpperCase(), r.content);
+        }
+      }
+
+      let mainOrderSeq = Math.max(
+        0,
+        ...Array.from(cardMap.values())
+          .filter((c) => !c.parent_id)
+          .map((c) => Number(c.sort_order) || 0)
       );
+      let createdCardsCount = 0;
+      let updatedCardsCount = 0;
+
+      for (const r of parsedRows) {
+        if (!r.card_no || r.card_type === '하위') continue;
+        const key = r.card_no.toUpperCase();
+        const existing = cardMap.get(key);
+        const customDesc = descByCardKey.get(key) || '';
+
+        if (!existing) {
+          mainOrderSeq += 1;
+          const { data: created, error } = await supabase
+            .from('job_cards')
+            .insert([
+              {
+                aircraft_no: activeAircraft,
+                parent_id: null,
+                wbs: String(mainOrderSeq),
+                zone: r.zone,
+                sta: r.sta,
+                bl: r.bl,
+                assignee: '',
+                card_no: r.card_no,
+                description:
+                  customDesc ||
+                  (r.card_type === '별도'
+                    ? `${r.card_no} (별도 작업카드)`
+                    : `${r.card_no} 작업카드`),
+                status: '대기',
+                delay_tag: '없음',
+                delay_sub: '해당없음',
+                next_ac_improve: false,
+                status_history: [],
+                sort_order: mainOrderSeq,
+              },
+            ])
+            .select()
+            .single();
+
+          if (error) throw error;
+          cardMap.set(key, created);
+          createdCardsCount += 1;
+        } else {
+          const patch = {};
+          if (!existing.sta && r.sta) patch.sta = r.sta;
+          if (!existing.bl && r.bl) patch.bl = r.bl;
+          if (!existing.zone && r.zone) patch.zone = r.zone;
+          if (customDesc && existing.description !== customDesc) {
+            patch.description = customDesc;
+          }
+
+          if (Object.keys(patch).length > 0) {
+            const { data: updated, error: updErr } = await supabase
+              .from('job_cards')
+              .update({ ...patch, updated_at: new Date().toISOString() })
+              .eq('id', existing.id)
+              .eq('aircraft_no', activeAircraft)
+              .select()
+              .single();
+            if (updErr) throw updErr;
+            cardMap.set(key, updated);
+            updatedCardsCount += 1;
+          }
+        }
+      }
+
+      for (const r of parsedRows) {
+        if (!r.card_no || r.card_type !== '하위') continue;
+        const key = r.card_no.toUpperCase();
+        const parentCard = r.parent_card_no
+          ? cardMap.get(r.parent_card_no.toUpperCase())
+          : null;
+        const existingChild = cardMap.get(key);
+        const customDesc = descByCardKey.get(key) || '';
+
+        if (!existingChild) {
+          const siblings = Array.from(cardMap.values()).filter(
+            (c) => c.parent_id === (parentCard?.id || null)
+          );
+          const nextChildOrder =
+            Math.max(0, ...siblings.map((c) => Number(c.sort_order) || 0)) + 1;
+
+          const { data: createdChild, error } = await supabase
+            .from('job_cards')
+            .insert([
+              {
+                aircraft_no: activeAircraft,
+                parent_id: parentCard ? parentCard.id : null,
+                wbs: parentCard?.wbs ? `${parentCard.wbs}.${nextChildOrder}` : null,
+                zone: r.zone || parentCard?.zone || 'Center Tank',
+                sta: r.sta || parentCard?.sta || '',
+                bl: r.bl || parentCard?.bl || '',
+                assignee: '',
+                card_no: r.card_no,
+                description: customDesc || `${r.card_no} 하위 작업카드`,
+                status: '대기',
+                sort_order: nextChildOrder,
+              },
+            ])
+            .select()
+            .single();
+
+          if (error) throw error;
+          cardMap.set(key, createdChild);
+          createdCardsCount += 1;
+        } else {
+          const patch = {};
+          if (!existingChild.parent_id && parentCard) patch.parent_id = parentCard.id;
+          if (!existingChild.sta && r.sta) patch.sta = r.sta;
+          if (!existingChild.bl && r.bl) patch.bl = r.bl;
+          if (customDesc && existingChild.description !== customDesc) {
+            patch.description = customDesc;
+          }
+
+          if (Object.keys(patch).length > 0) {
+            const { data: updatedChild, error: updErr } = await supabase
+              .from('job_cards')
+              .update({ ...patch, updated_at: new Date().toISOString() })
+              .eq('id', existingChild.id)
+              .eq('aircraft_no', activeAircraft)
+              .select()
+              .single();
+            if (updErr) throw updErr;
+            cardMap.set(key, updatedChild);
+            updatedCardsCount += 1;
+          }
+        }
+      }
+
+      // Opr에 번호가 있는 행만 세부 체크리스트 항목으로 등록
+      const targetCardIds = Array.from(
+        new Set(
+          parsedRows
+            .filter((r) => r.card_no && r.opr && r.content)
+            .map((r) => cardMap.get(r.card_no.toUpperCase())?.id)
+            .filter(Boolean)
+        )
+      );
+
+      const dbCountByCardId = {};
+      const existingTitlesByCardId = {};
+
+      if (targetCardIds.length > 0) {
+        const { data: existingItems, error: existErr } = await supabase
+          .from('card_checklist_items')
+          .select('card_id, title')
+          .in('card_id', targetCardIds);
+        if (existErr) throw existErr;
+
+        for (const row of existingItems || []) {
+          dbCountByCardId[row.card_id] = (dbCountByCardId[row.card_id] || 0) + 1;
+          if (!existingTitlesByCardId[row.card_id]) {
+            existingTitlesByCardId[row.card_id] = new Set();
+          }
+          existingTitlesByCardId[row.card_id].add(String(row.title || '').trim());
+        }
+      }
+
+      const checklistPayloads = [];
+      const orderByCard = {};
+
+      for (const r of parsedRows) {
+        if (!r.card_no || !r.opr || !r.content) continue;
+        const targetCard = cardMap.get(r.card_no.toUpperCase());
+        if (!targetCard) continue;
+
+        const formattedTitle = `[Opr. ${r.opr}] ${r.content}`;
+        const titleSet = existingTitlesByCardId[targetCard.id] || new Set();
+        if (titleSet.has(formattedTitle)) continue;
+
+        titleSet.add(formattedTitle);
+        existingTitlesByCardId[targetCard.id] = titleSet;
+
+        const baseLen = dbCountByCardId[targetCard.id] || 0;
+        orderByCard[targetCard.id] = (orderByCard[targetCard.id] || baseLen) + 1;
+
+        checklistPayloads.push({
+          card_id: targetCard.id,
+          title: formattedTitle,
+          is_done: false,
+          sort_order: orderByCard[targetCard.id],
+        });
+      }
+
+      if (checklistPayloads.length > 0) {
+        const { error: itemErr } = await supabase
+          .from('card_checklist_items')
+          .insert(checklistPayloads);
+        if (itemErr) throw itemErr;
+      }
+
+      await writeLog({
+        cardNo: 'BULK-QUICK',
+        actionType: 'STATUS',
+        detail: `${activeAircraft} 일괄등록 (카드+${createdCardsCount}, 갱신 ${updatedCardsCount}, 공정+${checklistPayloads.length})`,
+      });
+
+      setQuickBulkText('');
+      setShowQuickBulkModal(false);
+      await loadAircraftWorkspace(activeAircraft);
+
+      setNoticeMsg(
+        `[${activeAircraft}] 반영 완료: 카드 ${createdCardsCount}개 생성, ${updatedCardsCount}개 보완, 공정 ${checklistPayloads.length}건 추가`
+      );
+    } catch (err) {
+      console.error('일괄등록 오류 상세:', err);
+      setErrorMsg(err.message || '일괄등록 중 오류가 발생했습니다.');
+    } finally {
+      setQuickBulkSubmitting(false);
     }
   };
 
-  const addChecklistItem = async (cardId) => {
-    const text = (newChecklistText[cardId] || '').trim();
-    if (!text) return;
-    const target = activeCards.find((c) => c.id === cardId);
-    if (!target) return;
-    const nextList = [
-      ...(target.checklist || []),
-      { id: makeId('chk'), text, done: false },
-    ];
-    const updated = { ...target, checklist: nextList };
-    setCards((prev) => prev.map((c) => (c.id === cardId ? updated : c)));
-    setNewChecklistText((prev) => ({ ...prev, [cardId]: '' }));
-    await writeLog(updated, 'CHECKLIST_ADD', `체크 항목 추가: ${text}`);
-  };
+  const applyStatusUpdate = async (card, nextStatus, reasonMeta = {}) => {
+    setErrorMsg('');
+    const actionDate = reasonMeta.date || todayStr();
+    const nextHistory = addStatusHistory(card, nextStatus, {
+      ...reasonMeta,
+      date: actionDate,
+    });
 
-  const toggleNextAcImprove = async (cardId) => {
-    const target = activeCards.find((c) => c.id === cardId);
-    if (!target) return;
-    const updated = {
-      ...target,
-      next_ac_improve: !target.next_ac_improve,
+    const reasonText = (reasonMeta.reason || '').trim();
+    const reasonLine =
+      nextStatus === 'Hold' || nextStatus === 'QA대기'
+        ? `[${nextStatus} · ${reasonMeta.tag || '기타'}] ${reasonText || '사유 미기재'} (${actionDate})`
+        : '';
+
+    const updates = {
+      status: nextStatus,
+      updated_at: new Date().toISOString(),
+      status_history: nextHistory,
+      ...(nextStatus === '진행중' ? { actual_start: card.actual_start || actionDate } : {}),
+      ...(nextStatus === 'Hold'
+        ? {
+            hold_start: card.hold_start || actionDate,
+            delay_tag: reasonMeta.tag || card.delay_tag || '기타',
+            delay_sub: reasonText || card.delay_sub || '해당없음',
+          }
+        : {}),
+      ...(nextStatus === 'QA대기'
+        ? {
+            delay_tag: reasonMeta.tag || '도면/SRM 해석 확인',
+            delay_sub: reasonText || card.delay_sub || '해당없음',
+          }
+        : {}),
+      ...(nextStatus === 'Closed'
+        ? {
+            actual_start: card.actual_start || actionDate,
+            close_date: actionDate,
+          }
+        : {}),
+      ...(reasonLine
+        ? {
+            note: card.note ? `${card.note}\n${reasonLine}` : reasonLine,
+          }
+        : {}),
     };
-    setCards((prev) => prev.map((c) => (c.id === cardId ? updated : c)));
-    await persistCardUpsert(updated);
-    await writeLog(
-      updated,
-      'IMPROVE_FLAG',
-      `차기 호기 개선 반영: ${updated.next_ac_improve ? 'ON' : 'OFF'}`
-    );
-  };
 
-  // 카드 순서 이동 (▲/▼)
-  const moveCardOrder = async (cardId, dir) => {
-    const idx = activeCards.findIndex((c) => c.id === cardId);
-    const swapIdx = dir === 'up' ? idx - 1 : idx + 1;
-    if (idx < 0 || swapIdx < 0 || swapIdx >= activeCards.length) return;
+    const { error } = await supabase
+      .from('job_cards')
+      .update(updates)
+      .eq('id', card.id)
+      .eq('aircraft_no', activeAircraft);
 
-    const a = { ...activeCards[idx] };
-    const b = { ...activeCards[swapIdx] };
-    const tempOrder = a.sort_order ?? idx;
-    a.sort_order = b.sort_order ?? swapIdx;
-    b.sort_order = tempOrder;
-
-    setCards((prev) =>
-      prev.map((c) => (c.id === a.id ? a : c.id === b.id ? b : c))
-    );
-    await persistCardUpsert(a);
-    await persistCardUpsert(b);
-  };
-
-  // 소프트 삭제(휴지통 이동) 및 복구
-  const softDeleteCard = async (cardId) => {
-    const target = cards.find((c) => c.id === cardId);
-    if (!target) return;
-    const updated = { ...target, deleted_at: nowIso() };
-    setCards((prev) => prev.map((c) => (c.id === cardId ? updated : c)));
-    await persistCardUpsert(updated);
-    await writeLog(updated, 'DELETE', `휴지통 이동: ${target.card_no}`);
-    showToast(`${target.card_no} 카드가 휴지통으로 이동했습니다.`);
-  };
-
-  const restoreCard = async (cardId) => {
-    const target = cards.find((c) => c.id === cardId);
-    if (!target) return;
-    const updated = { ...target, deleted_at: null };
-    setCards((prev) => prev.map((c) => (c.id === cardId ? updated : c)));
-    await persistCardUpsert(updated);
-    await writeLog(updated, 'RESTORE', `카드 복구: ${target.card_no}`);
-    showToast(`${target.card_no} 카드가 복구되었습니다.`);
-  };
-
-  // 8열 파이프(|) 일괄등록 파싱 및 등록
-  const parseBulkLines = (raw) => {
-    return raw
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line, idx) => {
-        const cols = line.split('|').map((s) => s.trim());
-        const [
-          cardNo = '',
-          kind = 'SM',
-          parentCode = '',
-          zone = '',
-          sta = '',
-          bl = '',
-          opr = '',
-          title = '',
-        ] = cols;
-        return {
-          idx,
-          card_no: cardNo || `CARD-${idx + 1}`,
-          kind: kind || 'SM',
-          parentCode,
-          zone,
-          sta,
-          bl,
-          opr,
-          title: title || cardNo || `작업카드 ${idx + 1}`,
-        };
-      });
-  };
-
-  const handlePreviewBulk = () => {
-    setBulkPreview(parseBulkLines(bulkInput));
-  };
-
-  const handleConfirmBulk = async () => {
-    const rows = bulkPreview.length > 0 ? bulkPreview : parseBulkLines(bulkInput);
-    if (rows.length === 0) return;
-
-    const maxOrder = cards.reduce((m, c) => Math.max(m, c.sort_order ?? 0), 0);
-    const createdList = [];
-
-    for (let i = 0; i < rows.length; i += 1) {
-      const r = rows[i];
-      const matchedParent = r.parentCode
-        ? [...activeCards, ...createdList].find(
-            (c) =>
-              String(c.card_no).toLowerCase() === r.parentCode.toLowerCase()
-          )
-        : null;
-
-      const isCdf =
-        r.kind.toUpperCase() === 'CDF' ||
-        r.card_no.toUpperCase().startsWith('CDF');
-      const isR =
-        r.kind.toUpperCase().startsWith('R') ||
-        /-R0?\d+/i.test(r.card_no);
-
-      createdList.push({
-        id: makeId('bulk'),
-        aircraft,
-        card_no: r.card_no,
-        card_type: isCdf ? 'CDF' : isR ? 'R' : 'SM',
-        parent_card_id: matchedParent ? matchedParent.id : null,
-        cdf_no: isCdf ? r.card_no : '',
-        title: r.title,
-        zone: r.zone,
-        sta: r.sta,
-        bl: r.bl,
-        opr: r.opr,
-        status: '대기',
-        hold_reason: '',
-        assignee: '차성민',
-        actual_start: '',
-        next_ac_improve: false,
-        notes: r.opr ? `Opr: ${r.opr}` : '',
-        sort_order: maxOrder + i + 1,
-        deleted_at: null,
-        checklist: [],
-      });
+    if (error) {
+      const { status_history: _ignoredHistory, ...fallbackUpdates } = updates;
+      const { error: fallbackErr } = await supabase
+        .from('job_cards')
+        .update(fallbackUpdates)
+        .eq('id', card.id)
+        .eq('aircraft_no', activeAircraft);
+      if (fallbackErr) {
+        setErrorMsg(fallbackErr.message);
+        return;
+      }
     }
 
-    setCards((prev) => [...prev, ...createdList]);
-    setBulkInput('');
-    setBulkPreview([]);
-    setShowBulkBox(false);
-    for (const item of createdList) {
-      await persistCardUpsert(item);
-    }
-    await writeLog(
-      createdList[0],
-      'BULK_ADD',
-      `일괄등록 ${createdList.length}건 추가`
+    setCards((prev) => prev.map((c) => (c.id === card.id ? { ...c, ...updates } : c)));
+
+    await writeLog({
+      cardId: card.id,
+      cardNo: card.card_no,
+      actionType: nextStatus === 'Hold' || nextStatus === 'QA대기' ? 'HOLD' : 'STATUS',
+      detail: `상태: ${card.status} → ${nextStatus}${
+        reasonText ? ` (${reasonText})` : ''
+      } (${actionDate})`,
+      actor: card.assignee || '현장작업자',
+    });
+
+    setNoticeMsg(
+      `[${card.card_no}] '${nextStatus}' 변경 완료${
+        nextStatus === 'Closed'
+          ? ' · 간트바 구간 색 분절 및 지연 원인 리포트가 반영되었습니다.'
+          : ''
+      }`
     );
-    showToast(`${createdList.length}건의 카드가 등록되었습니다.`);
   };
 
-  // 간트차트 팝업 뷰 (?view=gantt)
-  if (isGanttView) {
-    return (
-      <div style={{ padding: 20, fontFamily: 'sans-serif', background: '#f8fafc', minHeight: '100vh' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-          <div>
-            <h2 style={{ margin: 0 }}>P2F Sec 44-45 간트 / 진행 현황 ({aircraft})</h2>
-            <p style={{ margin: '4px 0 0', color: '#64748b', fontSize: 13 }}>
-              메인 화면과 실시간 동기화됩니다.
-            </p>
-          </div>
-          <select value={aircraft} onChange={(e) => setAircraft(e.target.value)} style={{ padding: 6 }}>
-            <option value="1호기">1호기</option>
-            <option value="2호기">2호기</option>
-          </select>
-        </div>
+  const handleStatusChange = async (card, nextStatus) => {
+    if (nextStatus === 'Hold' || nextStatus === 'QA대기') {
+      setReasonModal({
+        open: true,
+        card,
+        nextStatus,
+        tag:
+          nextStatus === 'QA대기'
+            ? QA_REASON_OPTIONS[0]
+            : card.delay_tag && card.delay_tag !== '없음'
+            ? card.delay_tag
+            : HOLD_REASON_OPTIONS[0],
+        reason: '',
+        date: todayStr(),
+      });
+      return;
+    }
 
-        <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 10, padding: 14 }}>
-          {activeCards.map((c) => {
-            const pct = calcProgress(c);
-            const cType = detectCardType(c);
-            return (
-              <div
-                key={c.id}
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: '240px 1fr 90px',
-                  alignItems: 'center',
-                  gap: 12,
-                  padding: '8px 4px',
-                  borderBottom: '1px solid #f1f5f9',
-                  paddingLeft: c.parent_card_id ? 24 : 4,
-                }}
-              >
-                <div style={{ fontSize: 13, fontWeight: 600 }}>
-                  {c.parent_card_id ? '└ ' : ''}
-                  {c.card_no}{' '}
-                  <span style={{ fontSize: 11, color: '#2563eb' }}>[{cType}]</span>
-                </div>
-                <div style={{ background: '#e2e8f0', height: 14, borderRadius: 999, overflow: 'hidden' }}>
-                  <div
-                    style={{
-                      width: `${pct}%`,
-                      height: '100%',
-                      background: c.status === 'Closed' ? '#16a34a' : c.status === 'Hold' ? '#d97706' : '#2563eb',
-                    }}
-                  />
-                </div>
-                <div style={{ fontSize: 12, textAlign: 'right', fontWeight: 600 }}>
-                  {pct}% ({c.status})
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
+    await applyStatusUpdate(card, nextStatus);
+  };
+
+  const handleConfirmStatusReason = async (e) => {
+    e.preventDefault();
+    if (!reasonModal.card) return;
+    const { card, nextStatus, tag, reason, date } = reasonModal;
+    setReasonModal((prev) => ({ ...prev, open: false }));
+    await applyStatusUpdate(card, nextStatus, { tag, reason, date });
+  };
+
+  const handleToggleInlineChildForm = (parentCard) => {
+    setErrorMsg('');
+    setAddingItemCardId(null);
+    if (addingChildParentId === parentCard.id) {
+      setAddingChildParentId(null);
+      return;
+    }
+    const existingCount = cards.filter((c) => c.parent_id === parentCard.id).length;
+    const suggestedNo = `${parentCard.card_no}${existingCount + 1}`;
+    setAddingChildParentId(parentCard.id);
+    setExpandedParentIds((prev) => ({ ...prev, [parentCard.id]: true }));
+    setInlineChildForm({
+      ...EMPTY_CHILD,
+      card_no: suggestedNo,
+      zone: parentCard.zone || 'Center Tank',
+      sta: parentCard.sta || '',
+      bl: parentCard.bl || '',
+    });
+  };
+
+  const handleToggleInlineItemForm = (targetCard) => {
+    setErrorMsg('');
+    setAddingChildParentId(null);
+    if (addingItemCardId === targetCard.id) {
+      setAddingItemCardId(null);
+      return;
+    }
+    setAddingItemCardId(targetCard.id);
+    setInlineItemTitle('');
+    setInlineItemCaution('');
+    if (targetCard.parent_id) {
+      setExpandedParentIds((prev) => ({ ...prev, [targetCard.parent_id]: true }));
+      setExpandedChildIds((prev) => ({ ...prev, [targetCard.id]: true }));
+    } else {
+      setExpandedParentIds((prev) => ({ ...prev, [targetCard.id]: true }));
+    }
+  };
+
+  const handleCreateInlineChildCard = async (e, parentCard) => {
+    e.preventDefault();
+    if (!inlineChildForm.card_no.trim() || !inlineChildForm.description.trim()) {
+      setErrorMsg('하위 카드 번호와 작업 내용을 입력하세요.');
+      return;
+    }
+
+    setErrorMsg('');
+    const siblings = cards.filter((c) => c.parent_id === parentCard.id);
+    const nextOrder = Math.max(0, ...siblings.map((c) => Number(c.sort_order) || 0)) + 1;
+    const cleanAssignee = inlineChildForm.assignee.trim();
+
+    const { data: inserted, error } = await supabase
+      .from('job_cards')
+      .insert([
+        {
+          aircraft_no: activeAircraft,
+          parent_id: parentCard.id,
+          wbs: parentCard.wbs ? `${parentCard.wbs}.${nextOrder}` : null,
+          zone: inlineChildForm.zone,
+          sta: inlineChildForm.sta.trim(),
+          bl: inlineChildForm.bl.trim(),
+          assignee: cleanAssignee,
+          card_no: inlineChildForm.card_no.trim(),
+          description: inlineChildForm.description.trim(),
+          status: '대기',
+          sort_order: nextOrder,
+        },
+      ])
+      .select()
+      .single();
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    setCards((prev) => [...prev, inserted]);
+
+    await writeLog({
+      cardId: inserted.id,
+      cardNo: inserted.card_no,
+      actionType: 'STATUS',
+      detail: `하위 카드 생성 (상위: ${parentCard.card_no})`,
+      actor: cleanAssignee || '현장작업자',
+    });
+
+    setAddingChildParentId(null);
+    setInlineChildForm(EMPTY_CHILD);
+    setExpandedParentIds((prev) => ({ ...prev, [parentCard.id]: true }));
+    setNoticeMsg(`[${parentCard.card_no}] 하위에 '${inserted.card_no}' 카드가 추가되었습니다.`);
+  };
+
+  const appendChecklistItemToState = (cardId, insertedItem) => {
+    setChecklists((prev) => ({
+      ...prev,
+      [cardId]: [...(prev[cardId] || []), insertedItem],
+    }));
+  };
+
+  const handleCreateInlineChecklistItem = async (e, targetCard) => {
+    e.preventDefault();
+    const title = inlineItemTitle.trim();
+    const caution = inlineItemCaution.trim();
+    if (!title) {
+      setErrorMsg('세부 작업 항목 내용을 입력하세요.');
+      return;
+    }
+
+    setErrorMsg('');
+    const currentItems = checklists[targetCard.id] || [];
+    const basePayload = {
+      card_id: targetCard.id,
+      title,
+      is_done: false,
+      sort_order: currentItems.length + 1,
+    };
+
+    let insertedRow = null;
+    if (caution) {
+      const { data, error } = await supabase
+        .from('card_checklist_items')
+        .insert([{ ...basePayload, caution }])
+        .select()
+        .single();
+
+      if (error) {
+        const { data: fallbackData, error: fallbackErr } = await supabase
+          .from('card_checklist_items')
+          .insert([basePayload])
+          .select()
+          .single();
+        if (fallbackErr) {
+          setErrorMsg(fallbackErr.message);
+          return;
+        }
+        insertedRow = fallbackData ? { ...fallbackData, caution } : null;
+      } else {
+        insertedRow = data;
+      }
+    } else {
+      const { data, error } = await supabase
+        .from('card_checklist_items')
+        .insert([basePayload])
+        .select()
+        .single();
+      if (error) {
+        setErrorMsg(error.message);
+        return;
+      }
+      insertedRow = data;
+    }
+
+    if (insertedRow) {
+      appendChecklistItemToState(targetCard.id, insertedRow);
+    }
+
+    await writeLog({
+      cardId: targetCard.id,
+      cardNo: targetCard.card_no,
+      actionType: 'CHECKLIST',
+      detail: `세부항목 추가: ${title}${caution ? ` (주의: ${caution})` : ''}`,
+      actor: targetCard.assignee || '현장작업자',
+    });
+
+    setInlineItemTitle('');
+    setInlineItemCaution('');
+    if (targetCard.parent_id) {
+      setExpandedParentIds((prev) => ({ ...prev, [targetCard.parent_id]: true }));
+      setExpandedChildIds((prev) => ({ ...prev, [targetCard.id]: true }));
+    } else {
+      setExpandedParentIds((prev) => ({ ...prev, [targetCard.id]: true }));
+    }
+    setNoticeMsg(`[${targetCard.card_no}] 세부항목 '${title}'이 추가되었습니다.`);
+  };
+
+  const handleAddChecklistItem = async (card) => {
+    const title = newChecklistTitle.trim();
+    if (!title) return;
+
+    const currentItems = checklists[card.id] || [];
+    const { data: inserted, error } = await supabase
+      .from('card_checklist_items')
+      .insert([
+        {
+          card_id: card.id,
+          title,
+          is_done: false,
+          sort_order: currentItems.length + 1,
+        },
+      ])
+      .select()
+      .single();
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    if (inserted) {
+      appendChecklistItemToState(card.id, inserted);
+    }
+
+    await writeLog({
+      cardId: card.id,
+      cardNo: card.card_no,
+      actionType: 'CHECKLIST',
+      detail: `체크리스트 추가: ${title}`,
+      actor: card.assignee || '현장작업자',
+    });
+
+    setNewChecklistTitle('');
+  };
+
+  const handleToggleChecklistItem = async (card, item) => {
+    const nextDone = !item.is_done;
+    const nowIso = new Date().toISOString();
+    const itemUpdates = {
+      is_done: nextDone,
+      completed_by: nextDone ? card.assignee || '현장작업자' : '',
+      completed_at: nextDone ? nowIso : null,
+    };
+
+    const { error } = await supabase
+      .from('card_checklist_items')
+      .update(itemUpdates)
+      .eq('id', item.id);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    const currentItems = checklists[card.id] || [];
+    const nextItems = currentItems.map((i) => (i.id === item.id ? { ...i, ...itemUpdates } : i));
+    setChecklists((prev) => ({
+      ...prev,
+      [card.id]: nextItems,
+    }));
+
+    const nextDoneCount = nextItems.filter((i) => i.is_done).length;
+    const pct = calcProgressPct(nextDoneCount, nextItems.length, card.status);
+
+    await writeLog({
+      cardId: card.id,
+      cardNo: card.card_no,
+      actionType: 'CHECKLIST',
+      detail: `체크 ${nextDone ? '완료' : '해제'}: ${item.title} (${pct}%)`,
+      actor: card.assignee || '현장작업자',
+    });
+
+    setNoticeMsg(
+      `[${card.card_no}] 공정률 ${pct}% 반영됨${
+        nextDone ? ` · 체크일시: ${checkedDateTime(nowIso)}` : ''
+      }`
     );
-  }
+  };
 
-  // 계층형 카드 렌더링 (원본 SM -> 하위 CDF -> 하위 R01/R02 또는 직속 R01)
-  const renderCardTree = (card, depth = 0) => {
-    const children = activeCards.filter((c) => c.parent_card_id === card.id);
-    const linkedCdfs = getLinkedCdfs(card);
-    const openCdfCount = linkedCdfs.filter((c) => c.status !== 'Closed').length;
-    const op970Nums = getOp970CdfNumbers(card);
-    const cardType = detectCardType(card);
-    const isExpanded = Boolean(expandedCardIds[card.id]);
-    const pct = calcProgress(card);
-    const ndt = hasNdtBadge(card);
+  const renderChecklistRow = (targetCard, item) => {
+    const { oprNo, body } = parseChecklistTitle(item.title);
+    const highlight = getChecklistHighlightStyle(`${item.title} ${item.caution || ''}`);
+    const isNdtItem = hasNdtKeyword(item.title) || hasNdtKeyword(item.caution);
+    const isDone = !!item.is_done;
 
     return (
       <div
-        key={card.id}
-        style={{
-          marginLeft: depth > 0 ? 22 : 0,
-          marginTop: depth > 0 ? 8 : 10,
-          paddingLeft: depth > 0 ? 12 : 16,
-          paddingRight: 16,
-          paddingTop: 12,
-          paddingBottom: 12,
-          borderLeft: depth > 0 ? '2px solid #cbd5e1' : '1px solid #e2e8f0',
-          borderTop: depth === 0 ? '1px solid #e2e8f0' : '1px solid #e2e8f0',
-          borderRight: depth === 0 ? '1px solid #e2e8f0' : '1px solid #e2e8f0',
-          borderBottom: depth === 0 ? '1px solid #e2e8f0' : '1px solid #e2e8f0',
-          borderRadius: 10,
-          background: depth === 0 ? '#ffffff' : cardType === 'CDF' ? '#fff8f8' : '#f8fafc',
-        }}
+        key={item.id}
+        className={`group flex items-start justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+          isDone ? 'border-slate-200 bg-slate-50/90 opacity-65' : highlight.rowClass
+        }`}
       >
-        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8 }}>
-          <div style={{ flex: '1 1 380px' }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-              {children.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setExpandedCardIds((prev) => ({
-                      ...prev,
-                      [card.id]: !prev[card.id],
-                    }))
-                  }
-                  style={{
-                    border: '1px solid #cbd5e1',
-                    background: '#fff',
-                    borderRadius: 6,
-                    padding: '1px 6px',
-                    cursor: 'pointer',
-                    fontSize: 12,
-                  }}
-                >
-                  {isExpanded ? '▼' : '▶'} {children.length}
-                </button>
-              )}
+        <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
+          <input
+            type="checkbox"
+            checked={isDone}
+            onChange={() => handleToggleChecklistItem(targetCard, item)}
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer rounded border-slate-300"
+          />
 
-              <span style={{ fontWeight: 700, fontSize: 14, color: '#0f172a' }}>
-                {card.card_no}
-              </span>
-
-              {cardType === 'CDF' && (
-                <span
-                  style={{
-                    fontSize: 11,
-                    fontWeight: 700,
-                    padding: '2px 7px',
-                    borderRadius: 999,
-                    background: '#fee2e2',
-                    color: '#b91c1c',
-                    border: '1px solid #fca5a5',
-                  }}
-                >
-                  CDF
+          <div className="min-w-0 flex-1 leading-snug">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {oprNo && (
+                <span className="inline-flex shrink-0 items-center rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700">
+                  Opr {oprNo}
                 </span>
               )}
 
-              {cardType === 'R' && (
+              {highlight.badgeText && (
                 <span
-                  style={{
-                    fontSize: 11,
-                    fontWeight: 700,
-                    padding: '2px 7px',
-                    borderRadius: 999,
-                    background: '#e0e7ff',
-                    color: '#3730a3',
-                    border: '1px solid #a5b4fc',
-                  }}
+                  className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${highlight.badgeClass}`}
                 >
-                  R카드
+                  {highlight.badgeText}
                 </span>
               )}
 
-              {linkedCdfs.length > 0 && depth === 0 && (
-                <span
-                  style={{
-                    fontSize: 11,
-                    fontWeight: 700,
-                    padding: '2px 8px',
-                    borderRadius: 999,
-                    background: openCdfCount > 0 ? '#fef2f2' : '#f0fdf4',
-                    color: openCdfCount > 0 ? '#dc2626' : '#15803d',
-                    border: `1px solid ${openCdfCount > 0 ? '#fca5a5' : '#86efac'}`,
-                  }}
-                >
-                  CDF {linkedCdfs.length}건 (미결 {openCdfCount})
-                </span>
-              )}
-
-              {ndt && (
-                <span
-                  style={{
-                    fontSize: 11,
-                    fontWeight: 700,
-                    padding: '2px 7px',
-                    borderRadius: 999,
-                    background: '#fef3c7',
-                    color: '#92400e',
-                    border: '1px solid #fcd34d',
-                  }}
-                >
+              {isNdtItem && (
+                <span className="inline-flex shrink-0 items-center rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
                   ⚠️ NDT
                 </span>
               )}
 
-              <span style={{ fontSize: 12, color: '#475569', fontWeight: 600 }}>
-                [{pct}%]
+              <span
+                className={`break-words ${
+                  isDone ? 'text-slate-400 line-through' : 'font-medium text-slate-800'
+                }`}
+              >
+                {body}
               </span>
-            </div>
 
-            <div style={{ fontSize: 13, color: '#334155', marginTop: 4 }}>
-              {card.title}
+              {item.caution && (
+                <span
+                  title={item.caution}
+                  className="max-w-[260px] truncate rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800"
+                >
+                  ⚠️ {item.caution}
+                </span>
+              )}
             </div>
-
-            <div style={{ fontSize: 11, color: '#64748b', marginTop: 4 }}>
-              {[card.zone, card.sta, card.bl, card.opr ? `Opr ${card.opr}` : '']
-                .filter(Boolean)
-                .join(' · ')}{' '}
-              {card.assignee ? `| 담당: ${card.assignee}` : ''}{' '}
-              {card.hold_reason ? `| 보류사유: ${card.hold_reason}` : ''}
-            </div>
-
-            {op970Nums.length > 0 && depth === 0 && (
-              <div
-                style={{
-                  marginTop: 6,
-                  fontSize: 11,
-                  color: '#334155',
-                  background: '#f1f5f9',
-                  padding: '4px 8px',
-                  borderRadius: 6,
-                  display: 'inline-block',
-                }}
-              >
-                Op. 970 CDF 기입: <b>{op970Nums.join(' ; ')}</b>
-              </div>
-            )}
           </div>
+        </label>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-            <button
-              type="button"
-              onClick={() =>
-                setExpandedCardIds((prev) => ({
-                  ...prev,
-                  [card.id]: !prev[card.id],
-                }))
-              }
-              style={{
-                border: '1px solid #cbd5e1',
-                background: '#fff',
-                borderRadius: 7,
-                padding: '5px 9px',
-                fontSize: 12,
-                cursor: 'pointer',
-              }}
-            >
-              상세·체크
-            </button>
-
-            {depth === 0 && (
-              <button
-                type="button"
-                onClick={() => openCreateCdfModal(card.id)}
-                style={{
-                  border: '1px solid #fca5a5',
-                  background: '#fff5f5',
-                  color: '#b91c1c',
-                  borderRadius: 7,
-                  padding: '5px 9px',
-                  fontSize: 12,
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
-              >
-                + CDF 생성
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() =>
-                openCreateSubModal(card, cardType === 'CDF' ? 'R' : 'R')
-              }
-              style={{
-                border: '1px solid #cbd5e1',
-                background: '#fff',
-                borderRadius: 7,
-                padding: '5px 9px',
-                fontSize: 12,
-                cursor: 'pointer',
-              }}
-            >
-              + {cardType === 'CDF' ? 'R01/R02 등록' : '하위카드'}
-            </button>
-
-            <select
-              value={card.status}
-              onChange={(e) => handleRequestStatusChange(card.id, e.target.value)}
-              style={{
-                padding: '5px 8px',
-                borderRadius: 7,
-                border: '1px solid #cbd5e1',
-                fontSize: 12,
-                fontWeight: 600,
-                background: card.status === 'Closed' ? '#dcfce7' : '#fff',
-              }}
-            >
-              {STATUS_LIST.map((st) => (
-                <option key={st} value={st}>
-                  {st}
-                </option>
-              ))}
-            </select>
-
-            <button
-              type="button"
-              onClick={() => moveCardOrder(card.id, 'up')}
-              title="위로 이동"
-              style={{ border: '1px solid #e2e8f0', background: '#fff', borderRadius: 6, padding: '4px 6px', fontSize: 11, cursor: 'pointer' }}
-            >
-              ▲
-            </button>
-            <button
-              type="button"
-              onClick={() => moveCardOrder(card.id, 'down')}
-              title="아래로 이동"
-              style={{ border: '1px solid #e2e8f0', background: '#fff', borderRadius: 6, padding: '4px 6px', fontSize: 11, cursor: 'pointer' }}
-            >
-              ▼
-            </button>
-            <button
-              type="button"
-              onClick={() => softDeleteCard(card.id)}
-              title="휴지통으로 이동"
-              style={{ border: '1px solid #fecaca', background: '#fff', color: '#dc2626', borderRadius: 6, padding: '4px 7px', fontSize: 11, cursor: 'pointer' }}
-            >
-              삭제
-            </button>
-          </div>
-        </div>
-
-        {/* 상세 & 체크리스트 영역 */}
-        {isExpanded && (
-          <div
-            style={{
-              marginTop: 10,
-              paddingTop: 10,
-              borderTop: '1px dashed #e2e8f0',
-              fontSize: 12,
+        <div className="flex shrink-0 items-center gap-1.5">
+          {isDone && item.completed_at && (
+            <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+              {checkedDateTime(item.completed_at)}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              openDeleteChecklistModal(targetCard, item);
             }}
+            className="rounded border border-rose-200 bg-rose-50/80 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 opacity-75 transition-opacity hover:bg-rose-100 group-hover:opacity-100"
           >
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', marginBottom: 8 }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                담당자:
-                <select
-                  value={card.assignee || ''}
-                  onChange={async (e) => {
-                    const updated = { ...card, assignee: e.target.value };
-                    setCards((prev) =>
-                      prev.map((c) => (c.id === card.id ? updated : c))
-                    );
-                    await persistCardUpsert(updated);
-                  }}
-                  style={{ padding: '3px 6px', borderRadius: 6, border: '1px solid #cbd5e1' }}
-                >
-                  <option value="">미지정</option>
-                  {assignees.map((a) => (
-                    <option key={a} value={a}>
-                      {a}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={Boolean(card.next_ac_improve)}
-                  onChange={() => toggleNextAcImprove(card.id)}
-                />
-                차기 호기 개선 반영 (`next_ac_improve`)
-              </label>
-            </div>
-
-            <div style={{ marginBottom: 8 }}>
-              {(card.checklist || []).map((item) => (
-                <div
-                  key={item.id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    padding: '3px 0',
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={Boolean(item.done)}
-                    onChange={() => toggleChecklistItem(card.id, item.id)}
-                  />
-                  <span
-                    style={{
-                      textDecoration: item.done ? 'line-through' : 'none',
-                      color: item.done ? '#94a3b8' : '#1e293b',
-                    }}
-                  >
-                    {item.text}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            <div style={{ display: 'flex', gap: 6 }}>
-              <input
-                type="text"
-                placeholder="체크리스트 항목 추가..."
-                value={newChecklistText[card.id] || ''}
-                onChange={(e) =>
-                  setNewChecklistText((prev) => ({
-                    ...prev,
-                    [card.id]: e.target.value,
-                  }))
-                }
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    addChecklistItem(card.id);
-                  }
-                }}
-                style={{
-                  flex: 1,
-                  padding: '5px 8px',
-                  borderRadius: 6,
-                  border: '1px solid #cbd5e1',
-                  fontSize: 12,
-                }}
-              />
-              <button
-                type="button"
-                onClick={() => addChecklistItem(card.id)}
-                style={{
-                  padding: '5px 10px',
-                  borderRadius: 6,
-                  border: '1px solid #cbd5e1',
-                  background: '#f8fafc',
-                  cursor: 'pointer',
-                  fontSize: 12,
-                }}
-              >
-                추가
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* 하위 카드(CDF, R01/R02 등) */}
-        {children.length > 0 && (
-          <div style={{ marginTop: 6 }}>
-            {children.map((ch) => renderCardTree(ch, depth + 1))}
-          </div>
-        )}
+            삭제
+          </button>
+        </div>
       </div>
     );
   };
 
-  return (
-    <div
-      style={{
-        minHeight: '100vh',
-        background: '#f1f5f9',
-        color: '#0f172a',
-        padding: 18,
-        fontFamily:
-          '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif',
-      }}
-    >
-      <div style={{ maxWidth: 1060, margin: '0 auto' }}>
-        {toast && (
-          <div
-            style={{
-              position: 'fixed',
-              bottom: 20,
-              right: 20,
-              background: '#0f172a',
-              color: '#fff',
-              padding: '10px 14px',
-              borderRadius: 10,
-              fontSize: 13,
-              zIndex: 99,
-              boxShadow: '0 10px 25px rgba(0,0,0,0.2)',
+  const renderInlineDetailPanel = (targetCard) => {
+    const items = checklists[targetCard.id] || [];
+    const doneCount = items.filter((i) => i.is_done).length;
+    const pct = calcProgressPct(doneCount, items.length, targetCard.status);
+    const stageLabel = getWorkStageLabel(doneCount, items.length, targetCard.status);
+    const delays = getDelayReasons(targetCard);
+
+    return (
+      <div className="mt-2.5 space-y-3 rounded-xl border border-blue-200 bg-slate-50/90 p-3 text-xs">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
+          <div>
+            <span className="font-bold text-blue-700">{targetCard.card_no}</span>{' '}
+            <span className="font-semibold text-slate-800">체크리스트 & 상세정보</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setNewChecklistTitle('');
+              setOpenDetailCardId(null);
             }}
+            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
           >
-            {toast}
+            접기 ▲
+          </button>
+        </div>
+
+        <div className="rounded-lg border border-blue-100 bg-white p-2.5">
+          <div className="flex items-center justify-between font-bold text-slate-800">
+            <span>{stageLabel}</span>
+            <span className="text-blue-700">공정률 {pct}%</span>
+          </div>
+          <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+            <div
+              className="h-full bg-blue-600 transition-all duration-200"
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+        </div>
+
+        {targetCard.status === 'Closed' && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-2.5">
+            <div className="font-bold text-amber-900">완료 후 지연 원인 리포트</div>
+            {delays.length === 0 ? (
+              <p className="mt-1 text-[11px] text-amber-800">
+                기록된 Hold / QA대기 지연 사유가 없습니다.
+              </p>
+            ) : (
+              <ul className="mt-1.5 space-y-1">
+                {delays.map((d) => (
+                  <li
+                    key={d.id}
+                    className="rounded bg-white px-2 py-1 text-[11px] text-slate-800"
+                  >
+                    <span className="font-bold text-amber-700">
+                      [{d.status} · {d.tag}]
+                    </span>{' '}
+                    {d.reason}
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
 
-        {/* 상단 헤더 */}
-        <div
-          style={{
-            background: '#fff',
-            border: '1px solid #e2e8f0',
-            borderRadius: 12,
-            padding: 16,
-            display: 'flex',
-            flexWrap: 'wrap',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: 12,
-            marginBottom: 14,
-          }}
-        >
-          <div>
-            <h1 style={{ margin: 0, fontSize: 18 }}>
-              P2F Sec 44-45 공정 &amp; CDF / R카드 관리
-            </h1>
-            <p style={{ margin: '4px 0 0', fontSize: 12, color: '#64748b' }}>
-              CDF 생성 → 하위 CDF 카드 &amp; R01/R02 연계 → Op. 970 종결 점검
-            </p>
+        <div className="space-y-1.5 rounded-lg bg-white p-2.5">
+          <div className="font-semibold text-slate-700">
+            세부 체크리스트 ({doneCount}/{items.length})
           </div>
+          {items.length === 0 ? (
+            <p className="text-[11px] text-slate-400">등록된 세부 체크 항목이 없습니다.</p>
+          ) : (
+            items.map((item) => renderChecklistRow(targetCard, item))
+          )}
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-            <select
-              value={aircraft}
-              onChange={(e) => setAircraft(e.target.value)}
-              style={{
-                padding: '6px 10px',
-                borderRadius: 8,
-                border: '1px solid #cbd5e1',
-                fontWeight: 700,
-              }}
-            >
-              <option value="1호기">1호기</option>
-              <option value="2호기">2호기</option>
-            </select>
-
+          <div className="flex gap-1.5 pt-1">
+            <input
+              type="text"
+              value={newChecklistTitle}
+              onChange={(e) => setNewChecklistTitle(e.target.value)}
+              placeholder="세부 체크 항목 추가"
+              className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1 text-xs"
+            />
             <button
               type="button"
-              onClick={() => openCreateCdfModal('')}
-              style={{
-                padding: '7px 12px',
-                borderRadius: 8,
-                border: '1px solid #dc2626',
-                background: '#dc2626',
-                color: '#fff',
-                fontWeight: 700,
-                fontSize: 13,
-                cursor: 'pointer',
-              }}
+              onClick={() => handleAddChecklistItem(targetCard)}
+              className="rounded-lg bg-slate-800 px-3 py-1 text-xs font-semibold text-white"
             >
-              + CDF 생성
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowBulkBox((v) => !v)}
-              style={{
-                padding: '7px 12px',
-                borderRadius: 8,
-                border: '1px solid #cbd5e1',
-                background: '#fff',
-                fontWeight: 600,
-                fontSize: 13,
-                cursor: 'pointer',
-              }}
-            >
-              일괄등록(8열)
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                window.open(
-                  `${window.location.pathname}?view=gantt`,
-                  'p2f_gantt',
-                  'width=1100,height=700'
-                )
-              }
-              style={{
-                padding: '7px 12px',
-                borderRadius: 8,
-                border: '1px solid #cbd5e1',
-                background: '#fff',
-                fontWeight: 600,
-                fontSize: 13,
-                cursor: 'pointer',
-              }}
-            >
-              간트차트
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowTrash((v) => !v)}
-              style={{
-                padding: '7px 12px',
-                borderRadius: 8,
-                border: '1px solid #cbd5e1',
-                background: showTrash ? '#fef2f2' : '#fff',
-                fontWeight: 600,
-                fontSize: 13,
-                cursor: 'pointer',
-              }}
-            >
-              휴지통 ({trashedCards.length})
+              추가
             </button>
           </div>
         </div>
 
-        {/* 8열 파이프(|) 일괄등록 영역 */}
-        {showBulkBox && (
-          <div
-            style={{
-              background: '#fff',
-              border: '1px solid #cbd5e1',
-              borderRadius: 12,
-              padding: 14,
-              marginBottom: 14,
-            }}
-          >
-            <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 6 }}>
-              일괄등록 (형식: 카드번호 | 구분(SM/CDF/R) | 상위카드번호 | Zone | STA | BL | Opr | 작업명)
+        <form
+          onSubmit={(e) => handleSaveCardDetails(e, targetCard)}
+          className="space-y-2 rounded-lg bg-white p-2.5"
+        >
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 block font-semibold text-slate-600">카드번호 (제목)</label>
+              <input
+                type="text"
+                value={editForm.card_no}
+                onChange={(e) => setEditForm((p) => ({ ...p, card_no: e.target.value }))}
+                placeholder="카드번호 입력"
+                className="w-full rounded border border-slate-300 px-2 py-1 font-semibold"
+              />
             </div>
-            <textarea
-              rows={4}
-              value={bulkInput}
-              onChange={(e) => setBulkInput(e.target.value)}
-              placeholder="예: 777-53-40-FB609-002-SM | SM | | SEC 44 | STA 530 | LBL 96 | 010-990 | INSTL - BEAM"
-              style={{
-                width: '100%',
-                padding: 8,
-                borderRadius: 8,
-                border: '1px solid #cbd5e1',
-                fontSize: 12,
-              }}
+            <div className="sm:col-span-2">
+              <label className="mb-1 block font-semibold text-slate-600">작업 내용 (서브제목)</label>
+              <input
+                type="text"
+                value={editForm.description}
+                onChange={(e) => setEditForm((p) => ({ ...p, description: e.target.value }))}
+                placeholder="작업 내용 / 설명 입력"
+                className="w-full rounded border border-slate-300 px-2 py-1"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="font-semibold text-slate-600">담당자</label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg('');
+                    setShowAssigneeModal(true);
+                  }}
+                  className="text-[11px] font-semibold text-blue-600 underline hover:text-blue-800"
+                >
+                  목록 관리
+                </button>
+              </div>
+              <AssigneeSelect
+                key={targetCard.id}
+                value={editForm.assignee}
+                onChange={(val) => setEditForm((p) => ({ ...p, assignee: val }))}
+                options={assigneeOptions}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block font-semibold text-slate-600">Zone</label>
+              <select
+                value={editForm.zone}
+                onChange={(e) => setEditForm((p) => ({ ...p, zone: e.target.value }))}
+                className="w-full rounded border border-slate-300 px-2 py-1"
+              >
+                {CARD_ZONE_OPTIONS.map((z) => (
+                  <option key={z} value={z}>
+                    {z}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="mb-1 block font-semibold text-slate-600">STA</label>
+              <input
+                type="text"
+                value={editForm.sta}
+                onChange={(e) => setEditForm((p) => ({ ...p, sta: e.target.value }))}
+                className="w-full rounded border border-slate-300 px-2 py-1"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block font-semibold text-slate-600">BL</label>
+              <input
+                type="text"
+                value={editForm.bl}
+                onChange={(e) => setEditForm((p) => ({ ...p, bl: e.target.value }))}
+                className="w-full rounded border border-slate-300 px-2 py-1"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="mb-1 block font-semibold text-slate-600">지연사유</label>
+              <select
+                value={editForm.delay_tag}
+                onChange={(e) => setEditForm((p) => ({ ...p, delay_tag: e.target.value }))}
+                className="w-full rounded border border-slate-300 px-2 py-1"
+              >
+                {DELAY_TAG_OPTIONS.map((tag) => (
+                  <option key={tag} value={tag}>
+                    {tag}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block font-semibold text-slate-600">지연 세부</label>
+              <input
+                type="text"
+                value={editForm.delay_sub}
+                onChange={(e) => setEditForm((p) => ({ ...p, delay_sub: e.target.value }))}
+                className="w-full rounded border border-slate-300 px-2 py-1"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-1.5">
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-600">착수일</label>
+              <input
+                type="date"
+                value={editForm.actual_start}
+                onChange={(e) => setEditForm((p) => ({ ...p, actual_start: e.target.value }))}
+                className="w-full rounded border border-slate-300 px-1.5 py-1 text-[11px]"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-600">보류일</label>
+              <input
+                type="date"
+                value={editForm.hold_start}
+                onChange={(e) => setEditForm((p) => ({ ...p, hold_start: e.target.value }))}
+                className="w-full rounded border border-slate-300 px-1.5 py-1 text-[11px]"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-600">종료일</label>
+              <input
+                type="date"
+                value={editForm.close_date}
+                onChange={(e) => setEditForm((p) => ({ ...p, close_date: e.target.value }))}
+                className="w-full rounded border border-slate-300 px-1.5 py-1 text-[11px]"
+              />
+            </div>
+          </div>
+
+          <label className="flex items-center gap-2 font-semibold text-slate-700">
+            <input
+              type="checkbox"
+              checked={!!editForm.next_ac_improve}
+              onChange={(e) => setEditForm((p) => ({ ...p, next_ac_improve: e.target.checked }))}
             />
-            <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+            <span>차기 호기 개선 반영</span>
+          </label>
+
+          <div>
+            <label className="mb-1 block font-semibold text-slate-600">현장 메모</label>
+            <textarea
+              rows={2}
+              value={editForm.note}
+              onChange={(e) => setEditForm((p) => ({ ...p, note: e.target.value }))}
+              className="w-full rounded border border-slate-300 p-2"
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="w-full rounded-lg bg-blue-600 py-1.5 font-semibold text-white hover:bg-blue-700"
+          >
+            상세 정보 저장
+          </button>
+        </form>
+      </div>
+    );
+  };
+
+  const filteredMainCards = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return mainCards.filter((main) => {
+      const kids = childrenByParent[main.id] || [];
+      const group = [main, ...kids];
+
+      const matchesZone = zoneFilter === '전체' || group.some((c) => c.zone === zoneFilter);
+      const matchesStatus = statusFilter === '전체' || group.some((c) => c.status === statusFilter);
+      const matchesQuery =
+        !q ||
+        group.some(
+          (c) =>
+            c.card_no.toLowerCase().includes(q) ||
+            c.description.toLowerCase().includes(q) ||
+            (c.sta || '').toLowerCase().includes(q) ||
+            (c.assignee || '').toLowerCase().includes(q)
+        );
+
+      return matchesZone && matchesStatus && matchesQuery;
+    });
+  }, [mainCards, childrenByParent, zoneFilter, statusFilter, searchQuery]);
+
+  const visibleSelectableCardIds = useMemo(() => {
+    const ids = [];
+    for (const main of filteredMainCards) {
+      ids.push(main.id);
+      for (const kid of childrenByParent[main.id] || []) {
+        ids.push(kid.id);
+      }
+    }
+    return ids;
+  }, [filteredMainCards, childrenByParent]);
+
+  const allVisibleSelected =
+    visibleSelectableCardIds.length > 0 &&
+    visibleSelectableCardIds.every((id) => selectedCardIds.includes(id));
+
+  const handleToggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(visibleSelectableCardIds);
+      setSelectedCardIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      setSelectedCardIds((prev) => Array.from(new Set([...prev, ...visibleSelectableCardIds])));
+    }
+  };
+
+  if (isGanttWindow) {
+    return (
+      <GanttPopoutWindow
+        aircraftNo={activeAircraft}
+        cards={cards}
+        checklists={checklists}
+      />
+    );
+  }
+
+  const canDeleteActiveAircraft = !DEFAULT_AIRCRAFTS.includes(activeAircraft);
+  const trashForActiveAircraft = deletedTrash.filter(
+    (t) => !t.aircraft_no || t.aircraft_no === activeAircraft
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-100 text-slate-900">
+      {/* 담당자 목록 관리 모달 */}
+      {showAssigneeModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <div className="w-full max-w-md space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">담당자 목록 관리</h3>
+                <p className="text-slate-500">
+                  퇴사자를 삭제해도 기존 카드에 기록된 담당자 이력은 유지됩니다.
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={handlePreviewBulk}
-                style={{ padding: '6px 12px', borderRadius: 7, border: '1px solid #cbd5e1', background: '#f8fafc', cursor: 'pointer', fontSize: 12 }}
+                onClick={() => setShowAssigneeModal(false)}
+                className="rounded border border-slate-300 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-100"
               >
-                미리보기
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmBulk}
-                style={{ padding: '6px 12px', borderRadius: 7, border: '1px solid #2563eb', background: '#2563eb', color: '#fff', cursor: 'pointer', fontSize: 12, fontWeight: 600 }}
-              >
-                일괄 등록 실행
+                닫기
               </button>
             </div>
-            {bulkPreview.length > 0 && (
-              <div style={{ marginTop: 10, fontSize: 12, color: '#334155' }}>
-                미리보기 {bulkPreview.length}건:{" "}
-                {bulkPreview.map((p) => `${p.card_no}(${p.kind})`).join(', ')}
+
+            <form onSubmit={handleAddAssignee} className="flex gap-1.5">
+              <input
+                type="text"
+                autoFocus
+                value={newAssigneeInput}
+                onChange={(e) => setNewAssigneeInput(e.target.value)}
+                placeholder="새 담당자 이름 입력"
+                className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+              />
+              <button
+                type="submit"
+                className="rounded-lg bg-blue-600 px-3.5 py-1.5 font-bold text-white hover:bg-blue-700"
+              >
+                + 추가
+              </button>
+            </form>
+
+            {assigneeOptions.length === 0 ? (
+              <div className="rounded-xl bg-slate-50 p-4 text-center text-slate-500">
+                등록된 담당자가 없습니다. 위 입력칸에서 추가해 주세요.
+              </div>
+            ) : (
+              <div className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
+                {assigneeOptions.map((name) => (
+                  <div
+                    key={name}
+                    className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2"
+                  >
+                    <span className="font-semibold text-slate-800">{name}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteAssignee(name)}
+                      className="rounded border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700 hover:bg-red-100"
+                    >
+                      삭제
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
           </div>
-        )}
-
-        {/* 검색 및 필터 바 */}
-        <div
-          style={{
-            background: '#fff',
-            border: '1px solid #e2e8f0',
-            borderRadius: 12,
-            padding: 12,
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            gap: 8,
-            marginBottom: 14,
-          }}
-        >
-          <input
-            type="text"
-            placeholder="카드번호, CDF 번호, 작업명, 담당자 검색..."
-            value={searchText}
-            onChange={(e) => setSearchText(e.target.value)}
-            style={{
-              flex: '1 1 240px',
-              padding: '6px 10px',
-              borderRadius: 8,
-              border: '1px solid #cbd5e1',
-              fontSize: 13,
-            }}
-          />
-
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
-          >
-            <option value="ALL">전체 상태</option>
-            {STATUS_LIST.map((st) => (
-              <option key={st} value={st}>
-                {st}
-              </option>
-            ))}
-          </select>
-
-          <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 13, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={onlyOpenCdf}
-              onChange={(e) => setOnlyOpenCdf(e.target.checked)}
-            />
-            미결 CDF 보유 건만 보기
-          </label>
         </div>
+      )}
 
-        {/* 휴지통 목록 */}
-        {showTrash && (
-          <div
-            style={{
-              background: '#fff5f5',
-              border: '1px solid #fecaca',
-              borderRadius: 12,
-              padding: 14,
-              marginBottom: 14,
-            }}
-          >
-            <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>
-              삭제된 카드(휴지통)
+      {/* 삭제된 항목 복구(Undo) 모달 */}
+      {showTrashModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <div className="w-full max-w-2xl space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  [{activeAircraft}] 최근 삭제 항목 복구 (최대 {MAX_TRASH_ITEMS}건)
+                </h3>
+                <p className="text-slate-500">
+                  실수로 삭제한 선택 카드(하위·세부항목 포함) 및 세부항목을 다시 되돌립니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTrashModal(false)}
+                className="rounded border border-slate-300 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-100"
+              >
+                닫기
+              </button>
             </div>
-            {trashedCards.length === 0 ? (
-              <div style={{ fontSize: 12, color: '#64748b' }}>휴지통이 비어 있습니다.</div>
+
+            {trashForActiveAircraft.length === 0 ? (
+              <div className="rounded-xl bg-slate-50 p-6 text-center text-slate-500">
+                현재 {activeAircraft}에서 복구할 수 있는 삭제 기록이 없습니다.
+              </div>
             ) : (
-              trashedCards.map((t) => (
-                <div
-                  key={t.id}
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    padding: '6px 0',
-                    borderBottom: '1px solid #fee2e2',
-                    fontSize: 12,
-                  }}
-                >
-                  <span>
-                    <b>{t.card_no}</b> — {t.title}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => restoreCard(t.id)}
-                    style={{
-                      padding: '4px 9px',
-                      borderRadius: 6,
-                      border: '1px solid #cbd5e1',
-                      background: '#fff',
-                      cursor: 'pointer',
-                    }}
+              <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
+                {trashForActiveAircraft.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3"
                   >
-                    복구
-                  </button>
-                </div>
-              ))
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
+                          {entry.kind === 'checklist' ? '세부항목' : '선택 카드'}
+                        </span>
+                        <span className="truncate font-bold text-slate-900">{entry.label}</span>
+                      </div>
+                      <div className="mt-1 text-[11px] text-slate-500">
+                        삭제 시각: {checkedDateTime(entry.deleted_at)}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={restoringId === entry.id}
+                      onClick={() => handleRestoreTrashEntry(entry)}
+                      className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      {restoringId === entry.id ? '복구 중...' : '되돌리기(복구)'}
+                    </button>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
-        )}
+        </div>
+      )}
 
-        {/* 메인 카드 리스트 */}
-        {loading ? (
-          <div style={{ padding: 24, textAlign: 'center', color: '#64748b' }}>
-            불러오는 중...
-          </div>
-        ) : filteredRootCards.length === 0 ? (
-          <div
-            style={{
-              background: '#fff',
-              border: '1px solid #e2e8f0',
-              borderRadius: 12,
-              padding: 24,
-              textAlign: 'center',
-              color: '#64748b',
-              fontSize: 13,
-            }}
+      {/* 카드 & 공정 일괄등록 모달 */}
+      {showQuickBulkModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <form
+            onSubmit={handleQuickBulkSubmit}
+            className="w-full max-w-2xl space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-2xl"
           >
-            조건에 맞는 작업카드가 없습니다.
-          </div>
-        ) : (
-          filteredRootCards.map((root) => renderCardTree(root, 0))
-        )}
-
-        {/* 담당자 관리 & 최근 활동 로그 */}
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
-            gap: 14,
-            marginTop: 18,
-          }}
-        >
-          <div
-            style={{
-              background: '#fff',
-              border: '1px solid #e2e8f0',
-              borderRadius: 12,
-              padding: 14,
-            }}
-          >
-            <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>
-              담당자 목록 관리
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">
+                [{activeAircraft}] 카드 & 공정 일괄등록
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowQuickBulkModal(false)}
+                className="rounded border border-slate-300 px-2 py-1 text-slate-600 hover:bg-slate-100"
+              >
+                닫기
+              </button>
             </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
-              {assignees.map((person) => (
-                <span
-                  key={person}
-                  style={{
-                    fontSize: 12,
-                    background: '#f1f5f9',
-                    padding: '3px 8px',
-                    borderRadius: 999,
-                  }}
+
+            <div className="space-y-1 text-slate-500">
+              <p>
+                열 순서:{' '}
+                <code>카드번호 | 구분(마스터/하위/별도) | 상위카드 | Zone | STA | BL | Opr | 내용</code>
+              </p>
+              <p className="text-[11px] text-indigo-700">
+                - <strong>Opr이 비어 있는 행</strong>의 내용은 해당 카드의{' '}
+                <strong>서브제목(작업 내용)</strong>으로 저장되며, <strong>Opr 번호가 있는 행</strong>은
+                체크리스트 항목으로 등록됩니다.
+              </p>
+            </div>
+
+            <textarea
+              rows={10}
+              value={quickBulkText}
+              onChange={(e) => setQuickBulkText(e.target.value)}
+              placeholder="엑셀이나 탭/파이프(|) 구분 데이터를 그대로 붙여넣으세요."
+              className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs focus:border-indigo-500 focus:outline-none"
+            />
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={quickBulkSubmitting}
+                onClick={() => setShowQuickBulkModal(false)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 font-bold text-slate-700 hover:bg-slate-100"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                disabled={quickBulkSubmitting}
+                className="rounded-lg bg-indigo-600 px-4 py-2 font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {quickBulkSubmitting ? '등록 중...' : '일괄 등록 실행'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Hold / QA대기 전환 시 사유 입력 모달 */}
+      {reasonModal.open && reasonModal.card && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <form
+            onSubmit={handleConfirmStatusReason}
+            className="w-full max-w-md space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900">
+                [{reasonModal.card.card_no}] {reasonModal.nextStatus} 사유 입력
+              </h3>
+              <span className="rounded bg-amber-100 px-2 py-0.5 font-bold text-amber-800">
+                {reasonModal.nextStatus}
+              </span>
+            </div>
+            <p className="text-slate-500">
+              입력한 사유는 완료(Closed) 후 지연 원인 파악 및 간트바 구간 분석에 활용됩니다.
+            </p>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block font-semibold text-slate-700">구분 태그</label>
+                <select
+                  value={reasonModal.tag}
+                  onChange={(e) => setReasonModal((prev) => ({ ...prev, tag: e.target.value }))}
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
                 >
-                  {person}
-                </span>
-              ))}
+                  {(reasonModal.nextStatus === 'QA대기'
+                    ? QA_REASON_OPTIONS
+                    : HOLD_REASON_OPTIONS
+                  ).map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold text-slate-700">전환일</label>
+                <input
+                  type="date"
+                  value={reasonModal.date}
+                  onChange={(e) => setReasonModal((prev) => ({ ...prev, date: e.target.value }))}
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                />
+              </div>
             </div>
-            <div style={{ display: 'flex', gap: 6 }}>
+
+            <div>
+              <label className="mb-1 block font-semibold text-slate-700">간단 사유 (한 줄 메모)</label>
               <input
                 type="text"
-                placeholder="담당자 이름 추가"
-                value={newAssignee}
-                onChange={(e) => setNewAssignee(e.target.value)}
-                style={{
-                  flex: 1,
-                  padding: '5px 8px',
-                  borderRadius: 7,
-                  border: '1px solid #cbd5e1',
-                  fontSize: 12,
-                }}
+                autoFocus
+                value={reasonModal.reason}
+                onChange={(e) => setReasonModal((prev) => ({ ...prev, reason: e.target.value }))}
+                placeholder={
+                  reasonModal.nextStatus === 'QA대기'
+                    ? '예: SRM 51-20 체결 기준 QA 문의'
+                    : '예: Hi-Lok 칼라 자재 수급 대기'
+                }
+                className="w-full rounded-lg border border-slate-300 px-3 py-2"
               />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setReasonModal((prev) => ({ ...prev, open: false, card: null }))}
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 font-bold text-slate-700 hover:bg-slate-100"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-blue-600 px-4 py-1.5 font-bold text-white hover:bg-blue-700"
+              >
+                사유 저장 및 상태 변경
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 삭제 경고 및 2차 확인 모달 */}
+      {deleteModal.open && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 p-4">
+          <form
+            onSubmit={handleConfirmDelete}
+            className="w-full max-w-md space-y-3 rounded-2xl border border-red-200 bg-white p-5 text-xs shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-red-700">
+                {deleteModal.secondStepConfirmed
+                  ? '2차 최종 삭제 확인'
+                  : '삭제 전 경고 안내 (1차)'}
+              </h3>
+              <span className="rounded bg-red-100 px-2 py-0.5 font-bold text-red-800">
+                {deleteModal.kind === 'checklist'
+                  ? '세부항목'
+                  : `선택 카드 ${deleteModal.selectedCards.length}개`}
+              </span>
+            </div>
+
+            {deleteModal.kind === 'checklist' ? (
+              <div className="space-y-1 rounded-xl border border-red-200 bg-red-50 p-3 text-red-900">
+                <div className="font-bold">대상 카드: [{deleteModal.card?.card_no}]</div>
+                <div className="font-semibold">세부항목: {deleteModal.item?.title}</div>
+                <p className="text-[11px] leading-relaxed">
+                  선택한 세부항목 1개만 삭제됩니다. (삭제 후 상단 <strong>[삭제 복구]</strong>에서 되돌릴 수 있습니다.)
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-1.5 rounded-xl border border-red-200 bg-red-50 p-3 text-red-900">
+                <div className="font-bold">
+                  선택된 카드 {deleteModal.selectedCards.length}개
+                  {deleteModal.childCount > 0 ? ` (+ 연결된 하위카드 ${deleteModal.childCount}개)` : ''}
+                </div>
+                <div className="max-h-28 overflow-y-auto rounded bg-white/80 px-2 py-1.5 text-[11px] text-slate-800">
+                  {deleteModal.selectedCards.map((c) => (
+                    <div key={c.id} className="truncate">
+                      · [{c.card_no}] {c.description}
+                    </div>
+                  ))}
+                </div>
+                <p className="text-[11px] leading-relaxed">
+                  선택한 카드 및 관련 세부항목 <strong>{deleteModal.checklistCount}건</strong>이 삭제됩니다. (상단{' '}
+                  <strong>[삭제 복구]</strong>에서 되돌릴 수 있습니다.)
+                </p>
+              </div>
+            )}
+
+            {deleteModal.secondStepConfirmed && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 font-semibold text-amber-900">
+                2차 확인입니다. 정말 삭제하시겠습니까? (실수 시 상단 [삭제 복구]에서 되돌릴 수 있습니다)
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingTarget}
+                onClick={closeDeleteModal}
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                disabled={deletingTarget}
+                className="rounded-lg bg-red-600 px-4 py-1.5 font-bold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {deletingTarget
+                  ? '삭제 중...'
+                  : deleteModal.secondStepConfirmed
+                  ? '2차 확인 · 삭제 실행'
+                  : '경고 확인 · 2차 확인'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white px-4 py-3 shadow-sm">
+        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="text-xs font-semibold text-blue-600">B777 P2F SEC 44–45</div>
+            <h1 className="text-lg font-bold">
+              {activeAircraft} 전용 작업창{' '}
+              <span className="text-sm font-normal text-slate-500">({cards.length}건)</span>
+            </h1>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {aircraftList.map((ac) => {
+              const isActive = activeAircraft === ac;
+              return (
+                <button
+                  key={ac}
+                  type="button"
+                  onClick={() => setActiveAircraft(ac)}
+                  className={`rounded-lg px-3.5 py-2 text-sm font-bold transition ${
+                    isActive
+                      ? 'bg-blue-600 text-white shadow'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {ac} 창
+                </button>
+              );
+            })}
+
+            <form onSubmit={handleAddAircraft} className="flex items-center gap-1.5 pl-1">
+              <input
+                type="text"
+                value={newAircraftName}
+                onChange={(e) => setNewAircraftName(e.target.value)}
+                placeholder="예: 3호기"
+                className="w-24 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+              />
+              <button
+                type="submit"
+                className="rounded-lg bg-slate-800 px-3 py-1.5 text-sm font-semibold text-white hover:bg-slate-900"
+              >
+                + 호기 추가
+              </button>
+            </form>
+
+            {canDeleteActiveAircraft && (
+              <button
+                type="button"
+                disabled={deletingAircraft}
+                onClick={() => handleDeleteAircraft(activeAircraft)}
+                className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+              >
+                {deletingAircraft ? '삭제 중...' : `${activeAircraft} 삭제`}
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-5xl space-y-4 p-4">
+        {errorMsg && (
+          <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+            {errorMsg}
+          </div>
+        )}
+
+        {noticeMsg && (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+            {noticeMsg}
+          </div>
+        )}
+
+        <section className="space-y-3 rounded-xl bg-white p-4 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-bold">{activeAircraft} 작업카드 관리</div>
+              <div className="text-xs text-slate-500">
+                새 카드를 직접 추가하거나 <strong>일괄등록</strong>으로 카드와 공정을 한 번에 등록할 수 있습니다.
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => {
-                  const name = newAssignee.trim();
-                  if (!name || assignees.includes(name)) return;
-                  setAssignees((prev) => [...prev, name]);
-                  setNewAssignee('');
+                  setErrorMsg('');
+                  setShowNewCardForm((prev) => !prev);
                 }}
-                style={{
-                  padding: '5px 10px',
-                  borderRadius: 7,
-                  border: '1px solid #cbd5e1',
-                  background: '#f8fafc',
-                  cursor: 'pointer',
-                  fontSize: 12,
-                }}
+                className="rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700"
               >
-                등록
+                {showNewCardForm ? '카드 추가 폼 닫기' : '+ 카드 추가'}
+              </button>
+              <button
+                type="button"
+                onClick={openGanttPopup}
+                className="rounded-lg bg-slate-900 px-3.5 py-2 text-sm font-semibold text-white hover:bg-slate-800"
+              >
+                간트차트 새 창 열기
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorMsg('');
+                  setShowQuickBulkModal(true);
+                }}
+                className="rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
+              >
+                일괄등록
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorMsg('');
+                  setShowAssigneeModal(true);
+                }}
+                className="rounded-lg border border-slate-300 bg-slate-50 px-3.5 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-100"
+              >
+                담당자 관리 ({assigneeOptions.length})
+              </button>
+              <button
+                type="button"
+                disabled={selectedCardIds.length === 0}
+                onClick={openSelectedCardsDeleteModal}
+                className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                선택 삭제 ({selectedCardIds.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorMsg('');
+                  setShowTrashModal(true);
+                }}
+                className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-sm font-semibold text-amber-900 hover:bg-amber-100"
+              >
+                삭제 복구 ({trashForActiveAircraft.length})
               </button>
             </div>
           </div>
 
-          <div
-            style={{
-              background: '#fff',
-              border: '1px solid #e2e8f0',
-              borderRadius: 12,
-              padding: 14,
-            }}
-          >
-            <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>
-              최근 작업 / CDF 로그 ({aircraft})
-            </div>
-            <div style={{ maxHeight: 180, overflowY: 'auto', fontSize: 12 }}>
-              {logs.length === 0 ? (
-                <div style={{ color: '#64748b' }}>아직 기록된 로그가 없습니다.</div>
-              ) : (
-                logs.slice(0, 20).map((lg) => (
-                  <div
-                    key={lg.id}
-                    style={{
-                      padding: '5px 0',
-                      borderBottom: '1px solid #f1f5f9',
-                    }}
-                  >
-                    <span style={{ color: '#64748b', fontSize: 11 }}>
-                      {lg.created_at.slice(11, 19)}
-                    </span>{' '}
-                    <b>{lg.card_no}</b> — {lg.detail}
-                  </div>
-                ))
+          {visibleSelectableCardIds.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-xs">
+              <label className="flex cursor-pointer items-center gap-2 font-semibold text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelected}
+                  onChange={handleToggleSelectAllVisible}
+                />
+                <span>현재 목록 카드 전체 선택 ({visibleSelectableCardIds.length}개)</span>
+              </label>
+
+              {selectedCardIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedCardIds([])}
+                  className="text-slate-500 underline hover:text-slate-800"
+                >
+                  선택 해제 ({selectedCardIds.length}개 선택됨)
+                </button>
               )}
             </div>
-          </div>
-        </div>
-      </div>
+          )}
 
-      {/* CDF 생성 모달 */}
-      {cdfModalOpen && (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(15,23,42,0.45)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 16,
-            zIndex: 60,
-          }}
-        >
-          <form
-            onSubmit={handleCreateCdf}
-            style={{
-              background: '#fff',
-              borderRadius: 12,
-              padding: 20,
-              width: '100%',
-              maxWidth: 440,
-            }}
-          >
-            <h3 style={{ margin: '0 0 12px', fontSize: 16 }}>+ CDF 생성</h3>
-
-            <div style={{ marginBottom: 10 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                연계 원본 카드
-              </label>
-              <select
-                value={cdfTargetParentId}
-                onChange={(e) => setCdfTargetParentId(e.target.value)}
-                style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1' }}
-              >
-                {rootCards.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.card_no} — {c.title}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div style={{ marginBottom: 10 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                CDF 번호
-              </label>
-              <input
-                type="text"
-                value={cdfNoInput}
-                onChange={(e) => setCdfNoInput(e.target.value)}
-                placeholder="예: CDF-26043"
-                style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1' }}
-              />
-            </div>
-
-            <div style={{ marginBottom: 10 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                CDF 내용 / 이슈 요약
-              </label>
-              <textarea
-                rows={2}
-                value={cdfTitleInput}
-                onChange={(e) => setCdfTitleInput(e.target.value)}
-                placeholder="예: 브라켓 홀 얼라인 불일치로 CDF 발행"
-                style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1' }}
-              />
-            </div>
-
-            <div style={{ marginBottom: 14 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                담당자
-              </label>
-              <select
-                value={cdfAssigneeInput}
-                onChange={(e) => setCdfAssigneeInput(e.target.value)}
-                style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1' }}
-              >
-                {assignees.map((a) => (
-                  <option key={a} value={a}>
-                    {a}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button
-                type="button"
-                onClick={() => setCdfModalOpen(false)}
-                style={{ padding: '7px 12px', borderRadius: 8, border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }}
-              >
-                취소
-              </button>
-              <button
-                type="submit"
-                style={{ padding: '7px 14px', borderRadius: 8, border: '1px solid #dc2626', background: '#dc2626', color: '#fff', fontWeight: 700, cursor: 'pointer' }}
-              >
-                CDF 하위 카드 생성
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* 하위 카드(R01/R02 또는 일반 하위카드) 등록 모달 */}
-      {subModalOpen && subParentCard && (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(15,23,42,0.45)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 16,
-            zIndex: 60,
-          }}
-        >
-          <form
-            onSubmit={handleCreateSubCard}
-            style={{
-              background: '#fff',
-              borderRadius: 12,
-              padding: 20,
-              width: '100%',
-              maxWidth: 440,
-            }}
-          >
-            <h3 style={{ margin: '0 0 10px', fontSize: 16 }}>
-              + 하위 카드 등록 ({subParentCard.card_no})
-            </h3>
-
-            <div style={{ marginBottom: 10 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                카드 구분
-              </label>
-              <select
-                value={subTypeInput}
-                onChange={(e) => setSubTypeInput(e.target.value)}
-                style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1' }}
-              >
-                <option value="R">R카드 (R01 / R02 등)</option>
-                <option value="SM">일반 하위 작업카드 (SM1 / SM2 등)</option>
-              </select>
-            </div>
-
-            <div style={{ marginBottom: 10 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                카드 번호
-              </label>
-              <input
-                type="text"
-                value={subCardNoInput}
-                onChange={(e) => setSubCardNoInput(e.target.value)}
-                style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1' }}
-              />
-            </div>
-
-            <div style={{ marginBottom: 10 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                작업 내용
-              </label>
-              <textarea
-                rows={2}
-                value={subTitleInput}
-                onChange={(e) => setSubTitleInput(e.target.value)}
-                placeholder="예: R01 보강 플레이트 제작 및 설치"
-                style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1' }}
-              />
-            </div>
-
-            <div style={{ marginBottom: 14 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                담당자
-              </label>
-              <select
-                value={subAssigneeInput}
-                onChange={(e) => setSubAssigneeInput(e.target.value)}
-                style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1' }}
-              >
-                {assignees.map((a) => (
-                  <option key={a} value={a}>
-                    {a}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button
-                type="button"
-                onClick={() => setSubModalOpen(false)}
-                style={{ padding: '7px 12px', borderRadius: 8, border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }}
-              >
-                취소
-              </button>
-              <button
-                type="submit"
-                style={{ padding: '7px 14px', borderRadius: 8, border: '1px solid #2563eb', background: '#2563eb', color: '#fff', fontWeight: 700, cursor: 'pointer' }}
-              >
-                하위 카드 추가
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Hold 사유 선택 모달 */}
-      {holdModal && (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(15,23,42,0.45)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 16,
-            zIndex: 60,
-          }}
-        >
-          <div
-            style={{
-              background: '#fff',
-              borderRadius: 12,
-              padding: 20,
-              width: '100%',
-              maxWidth: 400,
-            }}
-          >
-            <h3 style={{ margin: '0 0 10px', fontSize: 16 }}>Hold 사유 선택</h3>
-            <select
-              value={holdModal.reason}
-              onChange={(e) =>
-                setHoldModal((prev) => ({ ...prev, reason: e.target.value }))
-              }
-              style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1', marginBottom: 14 }}
+          {showNewCardForm && (
+            <form
+              onSubmit={handleCreateNewCard}
+              className="space-y-2.5 rounded-xl border border-blue-200 bg-blue-50/60 p-3.5 text-xs"
             >
-              {HOLD_REASONS.map((r) => (
-                <option key={r} value={r}>
-                  {r}
-                </option>
-              ))}
-            </select>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button
-                type="button"
-                onClick={() => setHoldModal(null)}
-                style={{ padding: '7px 12px', borderRadius: 8, border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }}
-              >
-                취소
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const { cardId, reason } = holdModal;
-                  setHoldModal(null);
-                  await applyStatusChange(cardId, 'Hold', reason);
-                }}
-                style={{ padding: '7px 14px', borderRadius: 8, border: '1px solid #d97706', background: '#d97706', color: '#fff', fontWeight: 700, cursor: 'pointer' }}
-              >
-                Hold 확정
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+              <div className="font-bold text-blue-900">{activeAircraft} 새 작업카드 등록</div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <input
+                  type="text"
+                  value={newCardForm.card_no}
+                  onChange={(e) => setNewCardForm((p) => ({ ...p, card_no: e.target.value }))}
+                  placeholder="카드번호 (예: 777-P2F-44-01-SM)"
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2"
+                />
+                <input
+                  type="text"
+                  value={newCardForm.description}
+                  onChange={(e) => setNewCardForm((p) => ({ ...p, description: e.target.value }))}
+                  placeholder="작업 내용 / 설명"
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 sm:col-span-2"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <select
+                  value={newCardForm.zone}
+                  onChange={(e) => setNewCardForm((p) => ({ ...p, zone: e.target.value }))}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-2"
+                >
+                  {CARD_ZONE_OPTIONS.map((z) => (
+                    <option key={z} value={z}>
+                      {z}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={newCardForm.sta}
+                  onChange={(e) => setNewCardForm((p) => ({ ...p, sta: e.target.value }))}
+                  placeholder="STA (예: STA 1308)"
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2"
+                />
+                <input
+                  type="text"
+                  value={newCardForm.bl}
+                  onChange={(e) => setNewCardForm((p) => ({ ...p, bl: e.target.value }))}
+                  placeholder="BL (예: LBL)"
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2"
+                />
+                <AssigneeSelect
+                  value={newCardForm.assignee}
+                  onChange={(val) => setNewCardForm((p) => ({ ...p, assignee: val }))}
+                  options={assigneeOptions}
+                  className="rounded-lg py-2"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowNewCardForm(false)}
+                  className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 font-semibold text-slate-700"
+                >
+                  취소
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingCard}
+                  className="rounded-lg bg-blue-600 px-4 py-1.5 font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {creatingCard ? '등록 중...' : '카드 등록하기'}
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
 
-      {/* Op. 970 / Closed 종결 확인 모달 */}
-      {closeGuardModal && (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(15,23,42,0.45)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 16,
-            zIndex: 60,
-          }}
-        >
-          <div
-            style={{
-              background: '#fff',
-              borderRadius: 12,
-              padding: 20,
-              width: '100%',
-              maxWidth: 460,
-            }}
+        <section className="grid grid-cols-1 gap-2 rounded-xl bg-white p-3 shadow-sm sm:grid-cols-3">
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={`${activeAircraft} 카드번호, 작업명, STA, 담당자 검색`}
+            className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+          />
+          <select
+            value={zoneFilter}
+            onChange={(e) => setZoneFilter(e.target.value)}
+            className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
           >
-            <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>
-              ⚠️ Op. 970 / Closed 종결 확인 ({closeGuardModal.cardNo})
-            </h3>
+            {ZONE_OPTIONS.map((z) => (
+              <option key={z} value={z}>
+                Zone: {z}
+              </option>
+            ))}
+          </select>
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+          >
+            <option value="전체">상태: 전체</option>
+            {STATUS_OPTIONS.map((st) => (
+              <option key={st} value={st}>
+                상태: {st}
+              </option>
+            ))}
+          </select>
+        </section>
 
-            {closeGuardModal.unclosedItems.length > 0 ? (
-              <div
-                style={{
-                  background: '#fffbeb',
-                  border: '1px solid #fcd34d',
-                  borderRadius: 8,
-                  padding: 10,
-                  marginBottom: 10,
-                  fontSize: 12,
-                }}
-              >
-                <div style={{ fontWeight: 700, marginBottom: 4 }}>
-                  아직 Closed 되지 않은 하위 CDF / R카드:
-                </div>
-                {closeGuardModal.unclosedItems.map((item, idx) => (
-                  <div key={idx}>• {item}</div>
-                ))}
-              </div>
-            ) : (
-              <div style={{ fontSize: 12, color: '#15803d', marginBottom: 10 }}>
-                하위 CDF / R카드는 모두 Closed 상태입니다.
-              </div>
-            )}
-
-            {closeGuardModal.cdfNumbers.length > 0 && (
-              <div
-                style={{
-                  background: '#f1f5f9',
-                  borderRadius: 8,
-                  padding: 10,
-                  marginBottom: 14,
-                  fontSize: 12,
-                }}
-              >
-                <b>Op. 970 종이카드 기입용 CDF 번호:</b>{' '}
-                {closeGuardModal.cdfNumbers.join(' ; ')}
-              </div>
-            )}
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button
-                type="button"
-                onClick={() => setCloseGuardModal(null)}
-                style={{ padding: '7px 12px', borderRadius: 8, border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }}
-              >
-                취소
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const { cardId, nextStatus } = closeGuardModal;
-                  setCloseGuardModal(null);
-                  await applyStatusChange(cardId, nextStatus);
-                }}
-                style={{ padding: '7px 14px', borderRadius: 8, border: '1px solid #16a34a', background: '#16a34a', color: '#fff', fontWeight: 700, cursor: 'pointer' }}
-              >
-                확인 후 Closed 변경
-              </button>
+        <div className="space-y-2.5">
+          {loading ? (
+            <div className="rounded-xl bg-white p-8 text-center text-sm text-slate-500">
+              {activeAircraft} 전용 창을 불러오는 중입니다...
             </div>
-          </div>
+          ) : filteredMainCards.length === 0 ? (
+            <div className="rounded-xl bg-white p-8 text-center text-sm text-slate-500">
+              {activeAircraft} 창에 표시할 카드가 없습니다. 위 <strong>+ 카드 추가</strong> 또는{' '}
+              <strong>일괄등록</strong> 버튼을 눌러보세요.
+            </div>
+          ) : (
+            filteredMainCards.map((main) => {
+              const kids = childrenByParent[main.id] || [];
+              const ownChecklist = checklists[main.id] || [];
+              const hasNestedItems = kids.length > 0 || ownChecklist.length > 0;
+              const expanded = isParentExpanded(main.id);
+              const isDetailOpenHere = openDetailCardId === main.id;
+              const isAddingChildHere = addingChildParentId === main.id;
+              const isAddingMainItemHere = addingItemCardId === main.id;
+              const isMainSelected = selectedCardIds.includes(main.id);
+              const mainHasNdt = hasCardNdt(main, checklists, kids);
+
+              const mainOrderIdx = mainCards.findIndex((c) => c.id === main.id);
+              const isFirstMain = mainOrderIdx <= 0;
+              const isLastMain = mainOrderIdx === mainCards.length - 1;
+
+              const mainOwnDone = ownChecklist.filter((i) => i.is_done).length;
+              const mainOwnPct = calcProgressPct(mainOwnDone, ownChecklist.length, main.status);
+
+              const allGroupCards = [main, ...kids];
+              const allGroupItems = allGroupCards.flatMap((c) => checklists[c.id] || []);
+              const groupDone = allGroupItems.filter((i) => i.is_done).length;
+              const groupPct = calcProgressPct(groupDone, allGroupItems.length, main.status);
+              const groupStage = getWorkStageLabel(groupDone, allGroupItems.length, main.status);
+              const mainStatusDates = getStatusDateSummary(main);
+
+              return (
+                <div
+                  key={main.id}
+                  className={`rounded-xl border border-slate-200/90 bg-white p-3.5 shadow-sm transition ${
+                    isDetailOpenHere ? 'ring-2 ring-blue-500/50' : ''
+                  }`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <input
+                        type="checkbox"
+                        checked={isMainSelected}
+                        onChange={() => toggleSelectCard(main.id)}
+                        className="mt-1 h-4 w-4 cursor-pointer rounded border-slate-300"
+                        title="카드 선택"
+                      />
+                      {hasNestedItems && (
+                        <button
+                          type="button"
+                          onClick={() => toggleExpandParent(main.id)}
+                          className="mt-0.5 rounded border border-slate-300 bg-slate-50 px-1.5 py-0.5 text-xs font-bold text-slate-700 hover:bg-slate-200"
+                          title={expanded ? '하위/체크 접기' : '하위/체크 펼치기'}
+                        >
+                          {expanded ? '▼' : '▶'} {kids.length + ownChecklist.length}
+                        </button>
+                      )}
+                      <div className="min-w-[220px] flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-bold text-slate-900">{main.card_no}</span>
+                          <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-bold text-blue-800">
+                            공정률 {groupPct}%
+                          </span>
+                          {mainHasNdt && (
+                            <span className="rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                              ⚠️ NDT
+                            </span>
+                          )}
+                          {kids.length > 0 && (
+                            <span className="text-[11px] text-slate-500">
+                              (직접 {mainOwnPct}%)
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-slate-600">{main.description}</div>
+                        <div className="mt-1 flex flex-wrap gap-2 text-[11px] font-medium text-blue-700">
+                          <span>공정: {groupStage}</span>
+                          {mainStatusDates && (
+                            <span className="text-slate-600">· {mainStatusDates}</span>
+                          )}
+                          {main.assignee && <span>· 담당: {main.assignee}</span>}
+                          {main.delay_tag && main.delay_tag !== '없음' && (
+                            <span className="text-amber-700">· 지연: {main.delay_tag}</span>
+                          )}
+                        </div>
+
+                        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                          <div
+                            className="h-full bg-blue-600 transition-all duration-200"
+                            style={{ width: `${groupPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex items-center rounded-lg border border-slate-300 bg-slate-50">
+                        <button
+                          type="button"
+                          disabled={isFirstMain}
+                          onClick={() => handleMoveCardOrder(main, 'up')}
+                          title="위로 이동"
+                          className="px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-30"
+                        >
+                          ▲
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isLastMain}
+                          onClick={() => handleMoveCardOrder(main, 'down')}
+                          title="아래로 이동"
+                          className="border-l border-slate-300 px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-30"
+                        >
+                          ▼
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleDetailDrawer(main.id)}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                          isDetailOpenHere
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                        }`}
+                      >
+                        {isDetailOpenHere ? '상세 닫기 ▲' : '상세·체크 열기 ▼'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleInlineChildForm(main)}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                          isAddingChildHere
+                            ? 'bg-slate-200 text-slate-800'
+                            : 'bg-blue-50 text-blue-700 hover:bg-blue-100'
+                        }`}
+                      >
+                        {isAddingChildHere ? '닫기' : '+ 하위카드 추가'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleInlineItemForm(main)}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                          isAddingMainItemHere
+                            ? 'bg-slate-200 text-slate-800'
+                            : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                        }`}
+                      >
+                        {isAddingMainItemHere ? '닫기' : '+ 세부항목 추가'}
+                      </button>
+
+                      <select
+                        value={main.status}
+                        onChange={(e) => handleStatusChange(main, e.target.value)}
+                        className="rounded-lg border border-slate-300 px-2 py-1 text-xs font-semibold"
+                      >
+                        {STATUS_OPTIONS.map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {isDetailOpenHere && renderInlineDetailPanel(main)}
+
+                  {isAddingChildHere && (
+                    <form
+                      onSubmit={(e) => handleCreateInlineChildCard(e, main)}
+                      className="mt-2.5 space-y-2 rounded-lg border border-blue-200 bg-blue-50/60 p-2.5 text-xs"
+                    >
+                      <div className="font-bold text-blue-800">
+                        {main.card_no} 하위 작업카드 추가
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                        <input
+                          type="text"
+                          value={inlineChildForm.card_no}
+                          onChange={(e) =>
+                            setInlineChildForm((p) => ({ ...p, card_no: e.target.value }))
+                          }
+                          placeholder="하위 카드번호 (예: ...-SM1)"
+                          className="rounded border border-slate-300 bg-white px-2.5 py-1.5"
+                        />
+                        <input
+                          type="text"
+                          value={inlineChildForm.description}
+                          onChange={(e) =>
+                            setInlineChildForm((p) => ({ ...p, description: e.target.value }))
+                          }
+                          placeholder="하위 작업 설명"
+                          className="rounded border border-slate-300 bg-white px-2.5 py-1.5 sm:col-span-2"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                        <select
+                          value={inlineChildForm.zone}
+                          onChange={(e) =>
+                            setInlineChildForm((p) => ({ ...p, zone: e.target.value }))
+                          }
+                          className="rounded border border-slate-300 bg-white px-2 py-1.5"
+                        >
+                          {CARD_ZONE_OPTIONS.map((z) => (
+                            <option key={z} value={z}>
+                              {z}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={inlineChildForm.sta}
+                          onChange={(e) =>
+                            setInlineChildForm((p) => ({ ...p, sta: e.target.value }))
+                          }
+                          placeholder="STA (예: STA 1308)"
+                          className="rounded border border-slate-300 bg-white px-2 py-1.5"
+                        />
+                        <input
+                          type="text"
+                          value={inlineChildForm.bl}
+                          onChange={(e) =>
+                            setInlineChildForm((p) => ({ ...p, bl: e.target.value }))
+                          }
+                          placeholder="BL (예: LBL)"
+                          className="rounded border border-slate-300 bg-white px-2 py-1.5"
+                        />
+                        <AssigneeSelect
+                          value={inlineChildForm.assignee}
+                          onChange={(val) => setInlineChildForm((p) => ({ ...p, assignee: val }))}
+                          options={assigneeOptions}
+                          className="py-1.5"
+                        />
+                      </div>
+                      <div className="flex justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setAddingChildParentId(null)}
+                          className="rounded border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-700"
+                        >
+                          취소
+                        </button>
+                        <button
+                          type="submit"
+                          className="rounded bg-blue-600 px-3 py-1 font-semibold text-white hover:bg-blue-700"
+                        >
+                          하위카드 등록
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {isAddingMainItemHere && (
+                    <form
+                      onSubmit={(e) => handleCreateInlineChecklistItem(e, main)}
+                      className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 text-xs"
+                    >
+                      <span className="font-bold text-emerald-800">{main.card_no} 세부항목:</span>
+                      <input
+                        type="text"
+                        value={inlineItemTitle}
+                        onChange={(e) => setInlineItemTitle(e.target.value)}
+                        placeholder="예: 패스너 체결 확인 / Sealant 도포 / PT·HFEC 검사"
+                        className="min-w-[180px] flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5"
+                      />
+                      <input
+                        type="text"
+                        value={inlineItemCaution}
+                        onChange={(e) => setInlineItemCaution(e.target.value)}
+                        placeholder="주의사항 (선택: 예) 엣지마진 2D / WET)"
+                        className="min-w-[180px] flex-1 rounded border border-rose-200 bg-rose-50/50 px-2.5 py-1.5"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setAddingItemCardId(null)}
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-700"
+                      >
+                        닫기
+                      </button>
+                      <button
+                        type="submit"
+                        className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-700"
+                      >
+                        항목 추가
+                      </button>
+                    </form>
+                  )}
+
+                  {ownChecklist.length > 0 && expanded && (
+                    <div className="mt-2.5 space-y-1.5 rounded-lg border border-emerald-100 bg-emerald-50/35 px-3 py-2 text-xs">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-emerald-800">
+                        <span>
+                          {main.card_no} 세부 체크리스트 ({mainOwnDone}/{ownChecklist.length})
+                        </span>
+                        <span>공정률 {mainOwnPct}%</span>
+                      </div>
+                      {ownChecklist.map((item) => renderChecklistRow(main, item))}
+                    </div>
+                  )}
+
+                  {kids.length > 0 && expanded && (
+                    <div className="mt-2.5 space-y-2 border-l-2 border-blue-200 pl-3">
+                      {kids.map((child, childIdx) => {
+                        const items = checklists[child.id] || [];
+                        const doneCount = items.filter((i) => i.is_done).length;
+                        const childPct = calcProgressPct(doneCount, items.length, child.status);
+                        const childStage = getWorkStageLabel(doneCount, items.length, child.status);
+                        const childExpanded = isChildExpanded(child.id);
+                        const isChildDetailOpen = openDetailCardId === child.id;
+                        const isAddingChildItemHere = addingItemCardId === child.id;
+                        const childStatusDates = getStatusDateSummary(child);
+                        const isChildSelected = selectedCardIds.includes(child.id);
+                        const childHasNdt = hasCardNdt(child, checklists);
+                        const isFirstChild = childIdx === 0;
+                        const isLastChild = childIdx === kids.length - 1;
+
+                        return (
+                          <div
+                            key={child.id}
+                            className={`rounded-lg border border-slate-200/80 px-2.5 py-2 text-xs ${
+                              isChildDetailOpen
+                                ? 'bg-blue-50/70 ring-1 ring-blue-300'
+                                : 'bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="flex items-start gap-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={isChildSelected}
+                                  onChange={() => toggleSelectCard(child.id)}
+                                  className="mt-0.5 h-3.5 w-3.5 cursor-pointer rounded border-slate-300"
+                                  title="하위 카드 선택"
+                                />
+                                {items.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleExpandChild(child.id)}
+                                    className="mt-0.5 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                                    title={childExpanded ? '세부항목 접기' : '세부항목 펼치기'}
+                                  >
+                                    {childExpanded ? '▼' : '▶'} {items.length}
+                                  </button>
+                                )}
+                                <div>
+                                  <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-800">
+                                    <span>{child.card_no}</span>
+                                    <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-800">
+                                      {childPct}%
+                                    </span>
+                                    {childHasNdt && (
+                                      <span className="rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                                        ⚠️ NDT
+                                      </span>
+                                    )}
+                                    {items.length > 0 && (
+                                      <span className="text-[11px] text-blue-600">
+                                        ({doneCount}/{items.length})
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-slate-500">{child.description}</div>
+                                  <div className="mt-0.5 flex flex-wrap gap-2 text-[11px] font-medium text-emerald-700">
+                                    <span>공정: {childStage}</span>
+                                    {childStatusDates && (
+                                      <span className="text-slate-600">· {childStatusDates}</span>
+                                    )}
+                                    {child.sta && <span>· {child.sta}</span>}
+                                    {child.assignee && <span>· 담당: {child.assignee}</span>}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <div className="flex items-center rounded border border-slate-300 bg-white">
+                                  <button
+                                    type="button"
+                                    disabled={isFirstChild}
+                                    onClick={() => handleMoveCardOrder(child, 'up')}
+                                    title="위로 이동"
+                                    className="px-1.5 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-30"
+                                  >
+                                    ▲
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isLastChild}
+                                    onClick={() => handleMoveCardOrder(child, 'down')}
+                                    title="아래로 이동"
+                                    className="border-l border-slate-300 px-1.5 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-30"
+                                  >
+                                    ▼
+                                  </button>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleDetailDrawer(child.id)}
+                                  className={`rounded px-2 py-1 text-[11px] font-semibold transition ${
+                                    isChildDetailOpen
+                                      ? 'bg-blue-600 text-white'
+                                      : 'bg-white text-slate-700 ring-1 ring-slate-300 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  {isChildDetailOpen ? '상세 닫기 ▲' : '상세 열기 ▼'}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleInlineItemForm(child)}
+                                  className={`rounded px-2 py-1 text-[11px] font-semibold transition ${
+                                    isAddingChildItemHere
+                                      ? 'bg-slate-200 text-slate-800'
+                                      : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                                  }`}
+                                >
+                                  {isAddingChildItemHere ? '닫기' : '+ 세부항목 추가'}
+                                </button>
+
+                                <select
+                                  value={child.status}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => handleStatusChange(child, e.target.value)}
+                                  className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                                >
+                                  {STATUS_OPTIONS.map((st) => (
+                                    <option key={st} value={st}>
+                                      {st}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </div>
+
+                            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                              <div
+                                className="h-full bg-emerald-600 transition-all duration-200"
+                                style={{ width: `${childPct}%` }}
+                              />
+                            </div>
+
+                            {isChildDetailOpen && renderInlineDetailPanel(child)}
+
+                            {isAddingChildItemHere && (
+                              <form
+                                onSubmit={(e) => handleCreateInlineChecklistItem(e, child)}
+                                className="mt-2 flex flex-wrap items-center gap-1.5 rounded border border-emerald-200 bg-emerald-50/80 p-2 text-xs"
+                              >
+                                <span className="font-bold text-emerald-800">
+                                  {child.card_no} 세부항목:
+                                </span>
+                                <input
+                                  type="text"
+                                  value={inlineItemTitle}
+                                  onChange={(e) => setInlineItemTitle(e.target.value)}
+                                  placeholder="예: 홀 가공 / 패스너 체결 / PT·HFEC 검사"
+                                  className="min-w-[180px] flex-1 rounded border border-slate-300 bg-white px-2 py-1"
+                                />
+                                <input
+                                  type="text"
+                                  value={inlineItemCaution}
+                                  onChange={(e) => setInlineItemCaution(e.target.value)}
+                                  placeholder="주의사항 (선택: 예) 오픈홀 전체 검사)"
+                                  className="min-w-[180px] flex-1 rounded border border-rose-200 bg-rose-50/50 px-2 py-1"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setAddingItemCardId(null)}
+                                  className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700"
+                                >
+                                  닫기
+                                </button>
+                                <button
+                                  type="submit"
+                                  className="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                                >
+                                  항목 추가
+                                </button>
+                              </form>
+                            )}
+
+                            {items.length > 0 && childExpanded && (
+                              <div className="mt-2 space-y-1.5 rounded border border-emerald-100 bg-white px-2.5 py-2 text-xs">
+                                {items.map((item) => renderChecklistRow(child, item))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
         </div>
-      )}
+      </main>
     </div>
   );
 }

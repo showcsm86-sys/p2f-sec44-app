@@ -84,9 +84,10 @@ function calcProgressPct(doneCount, totalCount, status) {
   return 0;
 }
 
+// PT, HFEC, NDT, NDI 키워드 자동 감지
 function hasNdtKeyword(text = '') {
   const upper = String(text).toUpperCase();
-  return /\b(PT|HFEC|NDT)\b/.test(upper);
+  return /\b(PT|HFEC|NDT|NDI)\b/.test(upper);
 }
 
 function isCdfCard(card) {
@@ -119,7 +120,7 @@ function parseChecklistTitle(rawTitle = '') {
 
 function getChecklistHighlightStyle(text = '') {
   const upper = String(text || '').toUpperCase();
-  if (/\b(NDT|PT|HFEC)\b/.test(upper)) {
+  if (/\b(NDT|NDI|PT|HFEC)\b/.test(upper)) {
     return {
       rowClass: 'border-amber-200/90 bg-amber-50/45 hover:bg-amber-50/80',
       badgeText: '검사',
@@ -1228,7 +1229,6 @@ export default function App() {
     [activeAircraft]
   );
 
-  // 메인 카드의 전체 공정(본인 + 하위 카드) 완료 여부에 따라 메인 카드 상태를 자동 동기화하는 헬퍼
   const syncParentMainCardAutoStatus = async (
     parentId,
     nextChecklistsMap,
@@ -1287,7 +1287,7 @@ export default function App() {
     } else if (!isGroupWorkCompleted && parentCard.status === 'Card close 대기') {
       const nextHistory = addStatusHistory(parentCard, '진행중', {
         date: today,
-        reason: '하위 또는 세부 체크리스트 미완료 항목 발생',
+        reason: '하위 또는 세부 체크리스트 미완료 발생',
       });
       const payload = {
         status: '진행중',
@@ -3095,12 +3095,40 @@ export default function App() {
     setNoticeMsg(`[${targetCard.card_no}] 세부항목 '${title}'이 추가되었습니다.`);
   };
 
+  // 체크리스트 항목별 담당자 변경 (Location / Inst 등 공정별 작업자 지정)
+  const handleChangeChecklistWorker = async (card, item, rawWorker) => {
+    const cleanWorker = String(rawWorker || '').trim();
+    const { error } = await supabase
+      .from('card_checklist_items')
+      .update({ completed_by: cleanWorker })
+      .eq('id', item.id);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    setChecklists((prev) => ({
+      ...prev,
+      [card.id]: (prev[card.id] || []).map((i) =>
+        i.id === item.id ? { ...i, completed_by: cleanWorker } : i
+      ),
+    }));
+
+    setNoticeMsg(
+      `[${card.card_no}] '${item.title}' 담당자: ${cleanWorker || '미지정'}`
+    );
+  };
+
   const handleToggleChecklistItem = async (card, item) => {
     const nextDone = !item.is_done;
     const nowIso = new Date().toISOString();
+    const assignedWorker = String(item.completed_by || '').trim();
     const itemUpdates = {
       is_done: nextDone,
-      completed_by: nextDone ? card.assignee || '현장작업자' : '',
+      completed_by: nextDone
+        ? assignedWorker || card.assignee || ''
+        : assignedWorker,
       completed_at: nextDone ? nowIso : null,
     };
 
@@ -3129,9 +3157,7 @@ export default function App() {
     let autoStatusNotice = '';
     let nextCardsList = [...cards];
 
-    // 1) 체크를 누른 카드 본인(메인 또는 하위 카드)의 체크리스트 기준 자동 전환
     if (!card.parent_id) {
-      // 메인 카드인 경우: 본인 + 하위 카드 전체 체크리스트 기준으로 판단
       autoStatusNotice += await syncParentMainCardAutoStatus(
         card.id,
         nextChecklistsMap,
@@ -3139,7 +3165,6 @@ export default function App() {
         nowIso
       );
     } else {
-      // 하위 카드인 경우: 먼저 하위 카드 본인 상태 전환
       if (allItemsDone && (card.status === '대기' || card.status === '진행중')) {
         const today = todayStr();
         const nextHistory = addStatusHistory(card, 'Card close 대기', {
@@ -3167,7 +3192,7 @@ export default function App() {
             cardNo: card.card_no,
             actionType: 'STATUS',
             detail: `세부 체크리스트 100% 완료 → 'Card close 대기' 자동 전환`,
-            actor: card.assignee || '현장작업자',
+            actor: itemUpdates.completed_by || card.assignee || '현장작업자',
           });
           autoStatusNotice += ` · '${card.card_no}' → 'Card close 대기' 자동 전환`;
         }
@@ -3196,7 +3221,6 @@ export default function App() {
         }
       }
 
-      // 2) 하위 카드 변경 후 상위 메인 카드도 전체 100% 완료되었는지 자동 동기화
       autoStatusNotice += await syncParentMainCardAutoStatus(
         card.parent_id,
         nextChecklistsMap,
@@ -3210,7 +3234,7 @@ export default function App() {
       cardNo: card.card_no,
       actionType: 'CHECKLIST',
       detail: `체크 ${nextDone ? '완료' : '해제'}: ${item.title} (${pct}%)`,
-      actor: card.assignee || '현장작업자',
+      actor: itemUpdates.completed_by || card.assignee || '현장작업자',
     });
 
     setNoticeMsg(
@@ -3225,15 +3249,17 @@ export default function App() {
     const highlight = getChecklistHighlightStyle(`${item.title} ${item.caution || ''}`);
     const isNdtItem = hasNdtKeyword(item.title) || hasNdtKeyword(item.caution);
     const isDone = !!item.is_done;
+    const worker = String(item.completed_by || '').trim();
+    const hasCustomWorker = Boolean(worker && !assigneeOptions.includes(worker));
 
     return (
       <div
         key={item.id}
-        className={`group flex items-start justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
-          isDone ? 'border-slate-200 bg-slate-50/90 opacity-65' : highlight.rowClass
+        className={`group flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+          isDone ? 'border-slate-200 bg-slate-50/90' : highlight.rowClass
         }`}
       >
-        <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
+        <label className="flex min-w-[180px] flex-1 cursor-pointer items-start gap-2">
           <input
             type="checkbox"
             checked={isDone}
@@ -3283,12 +3309,44 @@ export default function App() {
           </div>
         </label>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          <select
+            value={worker}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => {
+              const val = e.target.value;
+              if (val === '__CUSTOM__') {
+                const typed = window.prompt('이 항목 담당자 이름을 입력하세요:', worker);
+                if (typed !== null) {
+                  handleChangeChecklistWorker(targetCard, item, typed);
+                }
+              } else {
+                handleChangeChecklistWorker(targetCard, item, val);
+              }
+            }}
+            title="항목별 담당자 선택"
+            className={`max-w-[96px] rounded border px-1.5 py-0.5 text-[11px] font-semibold ${
+              worker
+                ? 'border-blue-200 bg-blue-50/90 text-blue-800'
+                : 'border-slate-200 bg-white text-slate-500'
+            }`}
+          >
+            <option value="">담당자</option>
+            {hasCustomWorker && <option value={worker}>{worker}</option>}
+            {assigneeOptions.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+            <option value="__CUSTOM__">+직접입력</option>
+          </select>
+
           {isDone && item.completed_at && (
             <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-              {checkedDateTime(item.completed_at)}
+              {shortDate(item.completed_at)}
             </span>
           )}
+
           <button
             type="button"
             onClick={(e) => {
@@ -3296,7 +3354,7 @@ export default function App() {
               e.stopPropagation();
               openDeleteChecklistModal(targetCard, item);
             }}
-            className="rounded border border-rose-200 bg-rose-50/80 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 opacity-75 transition-opacity hover:bg-rose-100 group-hover:opacity-100"
+            className="rounded border border-rose-200 bg-rose-50/80 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 opacity-80 transition-opacity hover:bg-rose-100 group-hover:opacity-100"
           >
             삭제
           </button>
@@ -3597,12 +3655,15 @@ export default function App() {
             c.card_no.toLowerCase().includes(q) ||
             c.description.toLowerCase().includes(q) ||
             (c.sta || '').toLowerCase().includes(q) ||
-            (c.assignee || '').toLowerCase().includes(q)
+            (c.assignee || '').toLowerCase().includes(q) ||
+            (checklists[c.id] || []).some((it) =>
+              (it.completed_by || '').toLowerCase().includes(q)
+            )
         );
 
       return matchesZone && matchesStatus && matchesQuery;
     });
-  }, [mainCards, childrenByParent, zoneFilter, statusFilter, searchQuery]);
+  }, [mainCards, childrenByParent, checklists, zoneFilter, statusFilter, searchQuery]);
 
   const visibleSelectableCardIds = useMemo(() => {
     const ids = [];
@@ -4994,7 +5055,7 @@ export default function App() {
                         type="text"
                         value={inlineItemTitle}
                         onChange={(e) => setInlineItemTitle(e.target.value)}
-                        placeholder="예: 패스너 체결 확인 / Sealant 도포 / PT·HFEC 검사"
+                        placeholder="예: 패스너 체결 확인 / Sealant 도포 / PT·HFEC·NDI 검사"
                         className="min-w-[180px] flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5"
                       />
                       <input
@@ -5344,7 +5405,7 @@ export default function App() {
                                   type="text"
                                   value={inlineItemTitle}
                                   onChange={(e) => setInlineItemTitle(e.target.value)}
-                                  placeholder="예: 홀 가공 / 패스너 체결 / PT·HFEC 검사"
+                                  placeholder="예: 홀 가공 / 패스너 체결 / PT·HFEC·NDI 검사"
                                   className="min-w-[180px] flex-1 rounded border border-slate-300 bg-white px-2 py-1"
                                 />
                                 <input

@@ -3,8 +3,7 @@ import { supabase } from './lib/supabase';
 
 const DEFAULT_AIRCRAFTS = ['1호기', '2호기'];
 const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'Closed'];
-const ZONE_OPTIONS = ['전체', 'Center Tank', 'Pressure Deck', 'Wheel Well'];
-const CARD_ZONE_OPTIONS = ['Center Tank', 'Pressure Deck', 'Wheel Well'];
+const DEFAULT_ZONES = ['Center Tank', 'Pressure Deck', 'Wheel Well'];
 
 // 초기 기본 담당자 명단 (화면의 [담당자 관리]에서 추가/삭제 가능)
 const DEFAULT_ASSIGNEES = ['김철수', '이영희', '박민수', '정지훈', '현장작업자'];
@@ -30,6 +29,7 @@ const STORAGE_AIRCRAFT_KEY = 'p2f_sec44_aircraft_list_v1';
 const STORAGE_BACKUP_KEY = 'p2f_sec44_aircraft_backups_v1';
 const STORAGE_DELETED_TRASH_KEY = 'p2f_sec44_deleted_trash_v1';
 const STORAGE_ASSIGNEES_KEY = 'p2f_sec44_assignees_v1';
+const STORAGE_ZONES_KEY = 'p2f_sec44_zones_v1';
 const GANTT_CHANNEL_NAME = 'p2f_sec44_gantt_sync_v1';
 const MAX_LOCAL_BACKUPS = 5;
 const MAX_TRASH_ITEMS = 10;
@@ -586,7 +586,7 @@ function AssigneeSelect({ value, onChange, options, className = '', resetKey = '
   );
 }
 
-function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
+function GanttPopoutWindow({ aircraftNo, cards, checklists, zoneOptions }) {
   const [expandedIds, setExpandedIds] = useState({});
   const [pickedId, setPickedId] = useState(null);
   const [cardFilter, setCardFilter] = useState('전체');
@@ -693,7 +693,7 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
             onChange={(e) => setZoneFilter(e.target.value)}
             className="rounded-lg border border-[#3d3d3d] bg-[#2a2a2a] px-2.5 py-1.5 font-semibold text-white"
           >
-            {ZONE_OPTIONS.map((z) => (
+            {zoneOptions.map((z) => (
               <option key={z} value={z}>
                 Zone: {z}
               </option>
@@ -893,6 +893,13 @@ export default function App() {
     return Array.isArray(list) && list.length > 0 ? list : DEFAULT_AIRCRAFTS;
   });
 
+  const [savedZones, setSavedZones] = useState(() => {
+    const list = loadJson(STORAGE_ZONES_KEY, null);
+    return Array.isArray(list) && list.length > 0 ? list : DEFAULT_ZONES;
+  });
+  const [showZoneModal, setShowZoneModal] = useState(false);
+  const [newZoneInput, setNewZoneInput] = useState('');
+
   const [savedAssignees, setSavedAssignees] = useState(() => {
     const list = loadJson(STORAGE_ASSIGNEES_KEY, null);
     return Array.isArray(list) ? list : DEFAULT_ASSIGNEES;
@@ -1039,6 +1046,35 @@ export default function App() {
     document.addEventListener('mousedown', handleDocClick);
     return () => document.removeEventListener('mousedown', handleDocClick);
   }, [showAircraftMenu, showToolsMenu, openMainMenuCardId, openSubMenuCardId]);
+
+  const cardZoneOptions = useMemo(() => {
+    const fromCards = cards.map((c) => c.zone).filter(Boolean);
+    return Array.from(new Set([...savedZones, ...fromCards]));
+  }, [savedZones, cards]);
+
+  const filterZoneOptions = useMemo(
+    () => ['전체', ...cardZoneOptions],
+    [cardZoneOptions]
+  );
+
+  const handleAddZone = (e) => {
+    e.preventDefault();
+    const zoneName = newZoneInput.trim();
+    if (!zoneName) return;
+    if (cardZoneOptions.includes(zoneName)) {
+      setErrorMsg(`'${zoneName}' 구역은 이미 목록에 있습니다.`);
+      return;
+    }
+    const next = [...savedZones, zoneName];
+    setSavedZones(next);
+    saveJson(STORAGE_ZONES_KEY, next);
+    setNewCardForm((prev) => ({ ...prev, zone: zoneName }));
+    setInlineChildForm((prev) => ({ ...prev, zone: zoneName }));
+    setEditForm((prev) => ({ ...prev, zone: zoneName }));
+    setNewZoneInput('');
+    setErrorMsg('');
+    setNoticeMsg(`구역 '${zoneName}'이(가) 추가되었습니다.`);
+  };
 
   const assigneeOptions = useMemo(
     () => [...savedAssignees].sort((a, b) => a.localeCompare(b, 'ko')),
@@ -1956,7 +1992,7 @@ export default function App() {
       card_no: activeDetailCard.card_no || '',
       description: activeDetailCard.description || '',
       assignee: activeDetailCard.assignee || '',
-      zone: activeDetailCard.zone || 'Center Tank',
+      zone: activeDetailCard.zone || cardZoneOptions[0] || 'Center Tank',
       sta: activeDetailCard.sta || '',
       bl: activeDetailCard.bl || '',
       delay_tag: activeDetailCard.delay_tag || '없음',
@@ -1979,6 +2015,7 @@ export default function App() {
     activeDetailCard?.delay_sub,
     activeDetailCard?.note,
     activeDetailCard?.updated_at,
+    cardZoneOptions,
   ]);
 
   const { mainCards, childrenByParent } = useMemo(() => {
@@ -2072,7 +2109,7 @@ export default function App() {
             aircraft_no: activeAircraft,
             parent_id: parentCard.id,
             wbs: `CDF:${cleanCdfNo}`,
-            zone: parentCard.zone || 'Center Tank',
+            zone: parentCard.zone || cardZoneOptions[0] || 'Center Tank',
             sta: parentCard.sta || '',
             bl: parentCard.bl || '',
             assignee: cleanAssignee,
@@ -2358,13 +2395,14 @@ export default function App() {
         cardMap.set(String(c.card_no || '').trim().toUpperCase(), c);
       }
 
+      const fallbackZone = cardZoneOptions[0] || 'Center Tank';
       const parsedRows = rows.map((line) => {
         const cols = splitBulkLine(line);
         const card_no = (cols[0] || '').trim();
         const card_type = (cols[1] || '마스터').trim();
         const parent_card_no = (cols[2] || '').trim();
-        const zoneRaw = (cols[3] || 'Center Tank').trim();
-        const zone = CARD_ZONE_OPTIONS.includes(zoneRaw) ? zoneRaw : 'Center Tank';
+        const zoneRaw = (cols[3] || fallbackZone).trim();
+        const zone = cardZoneOptions.includes(zoneRaw) ? zoneRaw : fallbackZone;
         const sta = (cols[4] || '').trim();
         const bl = (cols[5] || '').trim();
         const opr = (cols[6] || '').trim();
@@ -2475,7 +2513,7 @@ export default function App() {
                 aircraft_no: activeAircraft,
                 parent_id: parentCard ? parentCard.id : null,
                 wbs: parentCard?.wbs ? `${parentCard.wbs}.${nextChildOrder}` : null,
-                zone: r.zone || parentCard?.zone || 'Center Tank',
+                zone: r.zone || parentCard?.zone || fallbackZone,
                 sta: r.sta || parentCard?.sta || '',
                 bl: r.bl || parentCard?.bl || '',
                 assignee: '',
@@ -2770,7 +2808,7 @@ export default function App() {
     setInlineChildForm({
       ...EMPTY_CHILD,
       card_no: defaultNo,
-      zone: parentCard.zone || 'Center Tank',
+      zone: parentCard.zone || cardZoneOptions[0] || 'Center Tank',
       sta: parentCard.sta || '',
       bl: parentCard.bl || '',
     });
@@ -3201,7 +3239,7 @@ export default function App() {
                 onChange={(e) => setEditForm((p) => ({ ...p, zone: e.target.value }))}
                 className="w-full rounded border border-slate-300 px-2 py-1"
               >
-                {CARD_ZONE_OPTIONS.map((z) => (
+                {cardZoneOptions.map((z) => (
                   <option key={z} value={z}>
                     {z}
                   </option>
@@ -3393,6 +3431,7 @@ export default function App() {
         aircraftNo={activeAircraft}
         cards={cards}
         checklists={checklists}
+        zoneOptions={filterZoneOptions}
       />
     );
   }
@@ -3629,6 +3668,59 @@ export default function App() {
               >
                 확인 후 Closed 변경
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showZoneModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <div className="w-full max-w-md space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">구역(Zone) 추가</h3>
+                <p className="text-slate-500">
+                  새 구역을 추가하면 카드 등록·상세 편집·필터 드롭다운에 바로 반영됩니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowZoneModal(false)}
+                className="rounded border border-slate-300 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-100"
+              >
+                닫기
+              </button>
+            </div>
+
+            <form onSubmit={handleAddZone} className="flex gap-1.5">
+              <input
+                type="text"
+                autoFocus
+                value={newZoneInput}
+                onChange={(e) => setNewZoneInput(e.target.value)}
+                placeholder="예: Forward Cargo, Wing Box"
+                className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+              />
+              <button
+                type="submit"
+                className="rounded-lg bg-blue-600 px-3.5 py-1.5 font-bold text-white hover:bg-blue-700"
+              >
+                + 추가
+              </button>
+            </form>
+
+            <div className="max-h-60 space-y-1.5 overflow-y-auto pr-1">
+              {cardZoneOptions.map((zoneName) => (
+                <div
+                  key={zoneName}
+                  className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2"
+                >
+                  <span className="font-semibold text-slate-800">{zoneName}</span>
+                  <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                    사용 중
+                  </span>
+                </div>
+              ))}
             </div>
           </div>
         </div>
@@ -4120,7 +4212,7 @@ export default function App() {
             <div>
               <div className="text-sm font-bold">{activeAircraft} 작업카드 관리</div>
               <div className="text-xs text-slate-500">
-                메인 액션으로 카드·CDF를 등록하고, 일괄등록·간트차트·담당자·복구는{' '}
+                메인 액션으로 카드·CDF를 등록하고, 일괄등록·간트차트·구역·담당자·복구는{' '}
                 <strong>보기/도구</strong>에서 열 수 있습니다.
               </div>
             </div>
@@ -4201,6 +4293,17 @@ export default function App() {
                     onClick={() => {
                       setShowToolsMenu(false);
                       setErrorMsg('');
+                      setShowZoneModal(true);
+                    }}
+                    className="w-full rounded-lg px-3 py-2 text-left font-semibold text-slate-800 hover:bg-slate-100"
+                  >
+                    구역 추가 ({cardZoneOptions.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowToolsMenu(false);
+                      setErrorMsg('');
                       setShowAssigneeModal(true);
                     }}
                     className="w-full rounded-lg px-3 py-2 text-left font-semibold text-slate-800 hover:bg-slate-100"
@@ -4274,7 +4377,7 @@ export default function App() {
                   onChange={(e) => setNewCardForm((p) => ({ ...p, zone: e.target.value }))}
                   className="rounded-lg border border-slate-300 bg-white px-2.5 py-2"
                 >
-                  {CARD_ZONE_OPTIONS.map((z) => (
+                  {cardZoneOptions.map((z) => (
                     <option key={z} value={z}>
                       {z}
                     </option>
@@ -4335,7 +4438,7 @@ export default function App() {
             onChange={(e) => setZoneFilter(e.target.value)}
             className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
           >
-            {ZONE_OPTIONS.map((z) => (
+            {filterZoneOptions.map((z) => (
               <option key={z} value={z}>
                 Zone: {z}
               </option>
@@ -4596,7 +4699,7 @@ export default function App() {
                           }
                           className="rounded border border-slate-300 bg-white px-2 py-1.5"
                         >
-                          {CARD_ZONE_OPTIONS.map((z) => (
+                          {cardZoneOptions.map((z) => (
                             <option key={z} value={z}>
                               {z}
                             </option>
@@ -4928,7 +5031,7 @@ export default function App() {
                                     }
                                     className="rounded border border-slate-300 bg-white px-2 py-1.5"
                                   >
-                                    {CARD_ZONE_OPTIONS.map((z) => (
+                                    {cardZoneOptions.map((z) => (
                                       <option key={z} value={z}>
                                         {z}
                                       </option>

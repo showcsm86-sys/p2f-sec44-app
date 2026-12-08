@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase } from './lib/supabase';
 
 const DEFAULT_AIRCRAFTS = ['1호기', '2호기'];
-const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'Closed'];
+const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'Card close 대기', 'Closed'];
 const DEFAULT_ZONES = ['Center Tank', 'Pressure Deck', 'Wheel Well'];
 
 // 초기 기본 담당자 명단 (화면의 [담당자 관리]에서 추가/삭제 가능)
@@ -79,7 +79,7 @@ function checkedDateTime(iso) {
 
 function calcProgressPct(doneCount, totalCount, status) {
   if (totalCount > 0) return Math.round((doneCount / totalCount) * 100);
-  if (status === 'Closed') return 100;
+  if (status === 'Closed' || status === 'Card close 대기') return 100;
   if (status === '진행중') return 30;
   return 0;
 }
@@ -162,7 +162,16 @@ function hasCardNdt(card, checklistsMap, childCards = []) {
 
 function getWorkStageLabel(doneCount, totalCount, status) {
   const pct = calcProgressPct(doneCount, totalCount, status);
-  if (status === 'Closed' && totalCount === 0) return '완료(Closed · 100%)';
+  if (status === 'Closed') {
+    return totalCount > 0
+      ? `완료(Closed · 100% · ${doneCount}/${totalCount})`
+      : '완료(Closed · 100%)';
+  }
+  if (status === 'Card close 대기') {
+    return totalCount > 0
+      ? `작업 완료 · Card close 대기 (${pct}% · ${doneCount}/${totalCount})`
+      : '작업 완료 · Card close 대기 (100%)';
+  }
   if (status === 'Hold') return `보류(Hold · ${pct}%)`;
   if (totalCount === 0) {
     return status === '대기' ? '착수 전 (0%)' : `${status} (${pct}%)`;
@@ -171,7 +180,7 @@ function getWorkStageLabel(doneCount, totalCount, status) {
   if (pct < 40) return `초기 분해/점검 (${pct}% · ${doneCount}/${totalCount})`;
   if (pct < 80) return `조립/체결 진행중 (${pct}% · ${doneCount}/${totalCount})`;
   if (pct < 100) return `마무리/검사 직전 (${pct}% · ${doneCount}/${totalCount})`;
-  return `체크 완료 · 종료 대기 (100% · ${doneCount}/${totalCount})`;
+  return `작업 완료 · Card close 대기 (100% · ${doneCount}/${totalCount})`;
 }
 
 function getStatusDateSummary(card) {
@@ -823,7 +832,11 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists, zoneOptions }) {
                                   );
                                 })
                               ) : (
-                                <div className="flex h-full w-full items-center justify-between bg-sky-600 px-2 text-[10px] font-bold text-white">
+                                <div
+                                  className={`flex h-full w-full items-center justify-between px-2 text-[10px] font-bold text-white ${
+                                    status === 'Card close 대기' ? 'bg-violet-600' : 'bg-sky-600'
+                                  }`}
+                                >
                                   <span className="truncate">{dateText}</span>
                                   <span className="ml-1 shrink-0">{pct}%</span>
                                 </div>
@@ -959,6 +972,7 @@ export default function App() {
     card: null,
     nextStatus: 'Closed',
     unclosedItems: [],
+    uncheckedChecklistItems: [],
     cdfNumbers: [],
   });
 
@@ -2664,6 +2678,14 @@ export default function App() {
         if (!nextDelayStart) nextDelayStart = actionDate;
         nextDelayEnd = actionDate;
       }
+    } else if (nextStatus === 'Card close 대기') {
+      if (!nextActualStart) {
+        nextActualStart = actionDate;
+      }
+      if (wasHold) {
+        if (!nextDelayStart) nextDelayStart = actionDate;
+        nextDelayEnd = actionDate;
+      }
     } else if (nextStatus === 'Closed') {
       if (!nextActualStart) nextActualStart = actionDate;
       nextCloseDate = actionDate;
@@ -2676,8 +2698,8 @@ export default function App() {
     const reasonLine =
       nextStatus === 'Hold'
         ? `[Hold · ${reasonMeta.tag || '기타'}] ${reasonText || '사유 미기재'} (${actionDate})`
-        : wasHold && nextStatus === '진행중'
-        ? `[Hold 해제 → 진행중] 재개일 ${actionDate}`
+        : wasHold && (nextStatus === '진행중' || nextStatus === 'Card close 대기')
+        ? `[Hold 해제 → ${nextStatus}] 전환일 ${actionDate}`
         : '';
 
     const fullUpdates = {
@@ -2735,8 +2757,10 @@ export default function App() {
     const dateInfoText =
       nextStatus === 'Hold'
         ? ` · Hold 시작일 ${actionDate}`
-        : wasHold && nextStatus === '진행중'
-        ? ` · Hold 종료일/재개일 ${actionDate}`
+        : wasHold && (nextStatus === '진행중' || nextStatus === 'Card close 대기')
+        ? ` · Hold 종료일 ${actionDate}`
+        : nextStatus === 'Card close 대기'
+        ? ' · 작업 완료(카드 정리/QA 마감 대기)'
         : ` · 적용일 ${actionDate}`;
 
     setNoticeMsg(
@@ -2766,13 +2790,16 @@ export default function App() {
       const unclosed = getUnclosedDescendants(card);
       const linkedCdfs = getLinkedCdfCards(card);
       const cdfNums = linkedCdfs.map((c) => getCdfBadgeLabel(c)).filter(Boolean);
+      const ownItems = checklists[card.id] || [];
+      const uncheckedOwnItems = ownItems.filter((it) => !it.is_done);
 
-      if (unclosed.length > 0 || cdfNums.length > 0) {
+      if (unclosed.length > 0 || cdfNums.length > 0 || uncheckedOwnItems.length > 0) {
         setCloseGuardModal({
           open: true,
           card,
           nextStatus,
           unclosedItems: unclosed,
+          uncheckedChecklistItems: uncheckedOwnItems,
           cdfNumbers: cdfNums,
         });
         return;
@@ -3002,7 +3029,64 @@ export default function App() {
     }));
 
     const nextDoneCount = nextItems.filter((i) => i.is_done).length;
+    const allItemsDone = nextItems.length > 0 && nextDoneCount === nextItems.length;
     const pct = calcProgressPct(nextDoneCount, nextItems.length, card.status);
+
+    let autoStatusNotice = '';
+
+    if (allItemsDone && (card.status === '대기' || card.status === '진행중')) {
+      const today = todayStr();
+      const nextHistory = addStatusHistory(card, 'Card close 대기', {
+        date: today,
+        reason: '세부 체크리스트 100% 완료 자동 전환',
+      });
+      const statusPayload = {
+        status: 'Card close 대기',
+        actual_start: card.actual_start || today,
+        status_history: nextHistory,
+        updated_at: nowIso,
+      };
+      const { error: stErr } = await supabase
+        .from('job_cards')
+        .update(statusPayload)
+        .eq('id', card.id);
+
+      if (!stErr) {
+        setCards((prev) =>
+          prev.map((c) => (c.id === card.id ? { ...c, ...statusPayload } : c))
+        );
+        await writeLog({
+          cardId: card.id,
+          cardNo: card.card_no,
+          actionType: 'STATUS',
+          detail: `세부 체크리스트 100% 완료 → 'Card close 대기' 자동 전환`,
+          actor: card.assignee || '현장작업자',
+        });
+        autoStatusNotice = ` · 전체 체크 완료 → 'Card close 대기'로 자동 전환되었습니다!`;
+      }
+    } else if (!allItemsDone && card.status === 'Card close 대기') {
+      const today = todayStr();
+      const nextHistory = addStatusHistory(card, '진행중', {
+        date: today,
+        reason: '세부 체크리스트 미완료 항목 발생',
+      });
+      const statusPayload = {
+        status: '진행중',
+        status_history: nextHistory,
+        updated_at: nowIso,
+      };
+      const { error: stErr } = await supabase
+        .from('job_cards')
+        .update(statusPayload)
+        .eq('id', card.id);
+
+      if (!stErr) {
+        setCards((prev) =>
+          prev.map((c) => (c.id === card.id ? { ...c, ...statusPayload } : c))
+        );
+        autoStatusNotice = ` · 미완료 항목 발생으로 '진행중'으로 되돌아갔습니다.`;
+      }
+    }
 
     await writeLog({
       cardId: card.id,
@@ -3015,7 +3099,7 @@ export default function App() {
     setNoticeMsg(
       `[${card.card_no}] 공정률 ${pct}% 반영됨${
         nextDone ? ` · 체크일시: ${checkedDateTime(nowIso)}` : ''
-      }`
+      }${autoStatusNotice}`
     );
   };
 
@@ -3152,7 +3236,9 @@ export default function App() {
           </div>
           <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-200">
             <div
-              className="h-full bg-blue-600 transition-all duration-200"
+              className={`h-full transition-all duration-200 ${
+                targetCard.status === 'Card close 대기' ? 'bg-violet-600' : 'bg-blue-600'
+              }`}
               style={{ width: `${pct}%` }}
             />
           </div>
@@ -3613,7 +3699,7 @@ export default function App() {
                 [{closeGuardModal.card.card_no}] Op. 970 / Closed 종결 확인
               </h3>
               <span className="rounded bg-amber-100 px-2 py-0.5 font-bold text-amber-900">
-                Op. 970 점검
+                종결 점검
               </span>
             </div>
 
@@ -3626,13 +3712,29 @@ export default function App() {
               </div>
             )}
 
+            {closeGuardModal.uncheckedChecklistItems.length > 0 && (
+              <div className="space-y-1 rounded-lg border border-violet-200 bg-violet-50 p-3 text-violet-950">
+                <div className="font-bold">
+                  아직 체크되지 않은 세부 체크리스트 항목이{' '}
+                  {closeGuardModal.uncheckedChecklistItems.length}건 있습니다:
+                </div>
+                <div className="max-h-28 space-y-0.5 overflow-y-auto pt-1">
+                  {closeGuardModal.uncheckedChecklistItems.map((it) => (
+                    <div key={it.id} className="truncate">
+                      · {it.title}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {closeGuardModal.unclosedItems.length > 0 ? (
               <div className="space-y-1 rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-950">
                 <div className="font-bold">
                   아직 Closed 되지 않은 하위 CDF / R카드가 {closeGuardModal.unclosedItems.length}건
                   있습니다:
                 </div>
-                <div className="max-h-32 space-y-0.5 overflow-y-auto pt-1">
+                <div className="max-h-28 space-y-0.5 overflow-y-auto pt-1">
                   {closeGuardModal.unclosedItems.map((item) => (
                     <div key={item.id}>
                       · <strong>{item.card_no}</strong> ({item.status}) — {item.description}
@@ -3641,9 +3743,11 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 font-semibold text-emerald-900">
-                하위 CDF / R카드는 모두 Closed 상태입니다.
-              </div>
+              closeGuardModal.uncheckedChecklistItems.length === 0 && (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 font-semibold text-emerald-900">
+                  하위 CDF / R카드는 모두 Closed 상태입니다.
+                </div>
+              )
             )}
 
             <div className="flex justify-end gap-2 pt-1">
@@ -4480,6 +4584,7 @@ export default function App() {
               const isAddingMainItemHere = addingItemCardId === main.id;
               const isMainSelected = selectedCardIds.includes(main.id);
               const mainHasNdt = hasCardNdt(main, checklists, kids);
+              const isMainClosePending = main.status === 'Card close 대기';
 
               const mainOrderIdx = mainCards.findIndex((c) => c.id === main.id);
               const isFirstMain = mainOrderIdx <= 0;
@@ -4498,9 +4603,11 @@ export default function App() {
               return (
                 <div
                   key={main.id}
-                  className={`rounded-xl border border-slate-200/90 bg-white p-3.5 shadow-sm transition ${
-                    isDetailOpenHere ? 'ring-2 ring-blue-500/50' : ''
-                  }`}
+                  className={`rounded-xl border p-3.5 shadow-sm transition ${
+                    isMainClosePending
+                      ? 'border-violet-300 bg-violet-50/35'
+                      : 'border-slate-200/90 bg-white'
+                  } ${isDetailOpenHere ? 'ring-2 ring-blue-500/50' : ''}`}
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="flex items-start gap-2">
@@ -4524,6 +4631,11 @@ export default function App() {
                       <div className="min-w-[220px] flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-bold text-slate-900">{main.card_no}</span>
+                          {isMainClosePending && (
+                            <span className="rounded-full border border-violet-300 bg-violet-100 px-2 py-0.5 text-[11px] font-bold text-violet-900">
+                              📋 Card close 대기 · 서류정리
+                            </span>
+                          )}
                           {linkedCdfs.length > 0 && (
                             <span className="rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
                               CDF ({linkedCdfs.map((c) => getCdfBadgeLabel(c)).join(', ')})
@@ -4557,7 +4669,9 @@ export default function App() {
 
                         <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
                           <div
-                            className="h-full bg-blue-600 transition-all duration-200"
+                            className={`h-full transition-all duration-200 ${
+                              isMainClosePending ? 'bg-violet-600' : 'bg-blue-600'
+                            }`}
                             style={{ width: `${groupPct}%` }}
                           />
                         </div>
@@ -4580,7 +4694,11 @@ export default function App() {
                       <select
                         value={main.status}
                         onChange={(e) => handleStatusChange(main, e.target.value)}
-                        className="rounded-lg border border-slate-300 px-2 py-1 text-xs font-semibold"
+                        className={`rounded-lg border px-2 py-1 text-xs font-semibold ${
+                          isMainClosePending
+                            ? 'border-violet-300 bg-violet-100 text-violet-900'
+                            : 'border-slate-300 bg-white'
+                        }`}
                       >
                         {STATUS_OPTIONS.map((st) => (
                           <option key={st} value={st}>
@@ -4812,6 +4930,7 @@ export default function App() {
                         const isChildSelected = selectedCardIds.includes(child.id);
                         const childHasNdt = hasCardNdt(child, checklists);
                         const childIsCdf = isCdfCard(child);
+                        const isChildClosePending = child.status === 'Card close 대기';
                         const childRSubCards = childrenByParent[child.id] || [];
                         const isFirstChild = childIdx === 0;
                         const isLastChild = childIdx === kids.length - 1;
@@ -4820,7 +4939,9 @@ export default function App() {
                           <div
                             key={child.id}
                             className={`rounded-lg border px-2.5 py-2 text-xs ${
-                              childIsCdf
+                              isChildClosePending
+                                ? 'border-violet-300 bg-violet-50/45'
+                                : childIsCdf
                                 ? 'border-rose-200/90 bg-rose-50/45'
                                 : 'border-slate-200/80 bg-slate-50'
                             } ${
@@ -4856,6 +4977,11 @@ export default function App() {
                                       </span>
                                     )}
                                     <span>{child.card_no}</span>
+                                    {isChildClosePending && (
+                                      <span className="rounded-full border border-violet-300 bg-violet-100 px-1.5 py-0.5 text-[10px] font-bold text-violet-900">
+                                        📋 Card close 대기
+                                      </span>
+                                    )}
                                     {childRSubCards.length > 0 && (
                                       <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
                                         R카드 {childRSubCards.length}건
@@ -4907,7 +5033,11 @@ export default function App() {
                                   value={child.status}
                                   onClick={(e) => e.stopPropagation()}
                                   onChange={(e) => handleStatusChange(child, e.target.value)}
-                                  className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                                  className={`rounded border px-2 py-1 text-xs ${
+                                    isChildClosePending
+                                      ? 'border-violet-300 bg-violet-100 font-semibold text-violet-900'
+                                      : 'border-slate-300 bg-white'
+                                  }`}
                                 >
                                   {STATUS_OPTIONS.map((st) => (
                                     <option key={st} value={st}>
@@ -4985,7 +5115,9 @@ export default function App() {
 
                             <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
                               <div
-                                className="h-full bg-emerald-600 transition-all duration-200"
+                                className={`h-full transition-all duration-200 ${
+                                  isChildClosePending ? 'bg-violet-600' : 'bg-emerald-600'
+                                }`}
                                 style={{ width: `${childPct}%` }}
                               />
                             </div>
@@ -5135,11 +5267,16 @@ export default function App() {
                                   const rPct = calcProgressPct(rDone, rItems.length, rCard.status);
                                   const isRDetailOpen = openDetailCardId === rCard.id;
                                   const isRSelected = selectedCardIds.includes(rCard.id);
+                                  const isRClosePending = rCard.status === 'Card close 대기';
 
                                   return (
                                     <div
                                       key={rCard.id}
-                                      className="rounded border border-indigo-200/80 bg-white px-2.5 py-2 text-xs"
+                                      className={`rounded border px-2.5 py-2 text-xs ${
+                                        isRClosePending
+                                          ? 'border-violet-300 bg-violet-50/50'
+                                          : 'border-indigo-200/80 bg-white'
+                                      }`}
                                     >
                                       <div className="flex flex-wrap items-start justify-between gap-2">
                                         <div className="flex items-start gap-1.5">
@@ -5156,6 +5293,11 @@ export default function App() {
                                                 R카드
                                               </span>
                                               <span>{rCard.card_no}</span>
+                                              {isRClosePending && (
+                                                <span className="rounded-full border border-violet-300 bg-violet-100 px-1.5 py-0.5 text-[10px] font-bold text-violet-900">
+                                                  📋 Card close 대기
+                                                </span>
+                                              )}
                                               <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-800">
                                                 {rPct}%
                                               </span>
@@ -5184,7 +5326,11 @@ export default function App() {
                                           <select
                                             value={rCard.status}
                                             onChange={(e) => handleStatusChange(rCard, e.target.value)}
-                                            className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                                            className={`rounded border px-2 py-1 text-xs ${
+                                              isRClosePending
+                                                ? 'border-violet-300 bg-violet-100 font-semibold text-violet-900'
+                                                : 'border-slate-300 bg-white'
+                                            }`}
                                           >
                                             {STATUS_OPTIONS.map((st) => (
                                               <option key={st} value={st}>

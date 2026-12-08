@@ -410,7 +410,7 @@ function buildGanttModel(mainCards, childrenByParent, checklists, isExpanded) {
     return {
       titleRange: '작업일 기록 시 날짜 막대 표시',
       dayHeaders: [],
-      items: rows.slice(0, 20).map((r) => ({
+      items: rows.slice(0, 30).map((r) => ({
         ...r,
         hasDates: false,
         leftPct: 0,
@@ -544,18 +544,36 @@ function AssigneeSelect({ value, onChange, options, className = '' }) {
 function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
   const [expandedIds, setExpandedIds] = useState({});
   const [pickedId, setPickedId] = useState(null);
+  const [cardFilter, setCardFilter] = useState('전체');
+  const [statusFilter, setStatusFilter] = useState('전체');
+  const [zoneFilter, setZoneFilter] = useState('전체');
 
   const toggleRow = useCallback((id) => {
-    setExpandedIds((prev) => ({ ...prev, [id]: prev[id] === false ? true : false }));
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   }, []);
 
-  const isExpanded = useCallback((id) => expandedIds[id] !== false, [expandedIds]);
+  // 간트차트도 기본 접힘 상태 유지
+  const isExpanded = useCallback((id) => !!expandedIds[id], [expandedIds]);
+
+  const selectableMainCards = useMemo(
+    () => cards.filter((c) => !c.parent_id).sort(sortCardsByOrder),
+    [cards]
+  );
 
   const { mainCards, childrenByParent } = useMemo(() => {
-    const mains = cards.filter((c) => !c.parent_id).sort(sortCardsByOrder);
+    const matchesCard = (c) => {
+      const okStatus = statusFilter === '전체' || c.status === statusFilter;
+      const okZone = zoneFilter === '전체' || c.zone === zoneFilter;
+      return okStatus && okZone;
+    };
+
+    const rawMains = selectableMainCards.filter((m) =>
+      cardFilter === '전체' ? true : m.id === cardFilter
+    );
+
     const map = {};
     for (const c of cards) {
-      if (c.parent_id) {
+      if (c.parent_id && matchesCard(c)) {
         if (!map[c.parent_id]) map[c.parent_id] = [];
         map[c.parent_id].push(c);
       }
@@ -563,8 +581,13 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
     for (const pid of Object.keys(map)) {
       map[pid].sort(sortCardsByOrder);
     }
+
+    const mains = rawMains.filter(
+      (m) => matchesCard(m) || (map[m.id] && map[m.id].length > 0)
+    );
+
     return { mainCards: mains, childrenByParent: map };
-  }, [cards]);
+  }, [cards, selectableMainCards, cardFilter, statusFilter, zoneFilter]);
 
   const gantt = useMemo(
     () => buildGanttModel(mainCards, childrenByParent, checklists, isExpanded),
@@ -576,35 +599,79 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
     [gantt.items, pickedId]
   );
 
+  const hasActiveFilter =
+    cardFilter !== '전체' || statusFilter !== '전체' || zoneFilter !== '전체';
+
   return (
     <div className="min-h-screen bg-[#191919] text-[#e6e6e4]">
-      <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2 border-b border-[#2f2f2f] bg-[#202020] px-4 py-3">
+      <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-[#2f2f2f] bg-[#202020] px-4 py-3">
         <div>
           <div className="text-[11px] font-bold text-sky-400">
             B777 P2F SEC 44–45 · GANTT WINDOW
           </div>
           <h1 className="text-base font-bold text-white">
             {aircraftNo} 타임라인 간트차트{' '}
-            <span className="ml-2 text-xs font-normal text-neutral-400">{gantt.titleRange}</span>
+            <span className="ml-2 text-xs font-normal text-neutral-400">
+              {gantt.titleRange} · 표시 {mainCards.length}건
+            </span>
           </h1>
         </div>
-        <div className="flex flex-wrap items-center gap-3 text-[11px] text-neutral-300">
-          <span className="flex items-center gap-1">
-            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-sky-600" />
-            진행/단일 막대
-          </span>
-          <span className="flex items-center gap-1">
-            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-amber-500" />
-            Closed 후 Hold 구간
-          </span>
-          <span className="flex items-center gap-1">
-            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-purple-500" />
-            Closed 후 QA대기 구간
-          </span>
-          <span className="flex items-center gap-1">
-            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-emerald-600" />
-            Closed 완료 진행구간
-          </span>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {/* 작업카드별 보기 */}
+          <select
+            value={cardFilter}
+            onChange={(e) => setCardFilter(e.target.value)}
+            className="max-w-[260px] rounded-lg border border-sky-500/60 bg-[#2a2a2a] px-2.5 py-1.5 font-semibold text-sky-200"
+          >
+            <option value="전체">작업카드: 전체 ({selectableMainCards.length}개)</option>
+            {selectableMainCards.map((mc) => (
+              <option key={mc.id} value={mc.id}>
+                {mc.card_no} — {mc.description}
+              </option>
+            ))}
+          </select>
+
+          {/* 작업상태별 보기 */}
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="rounded-lg border border-[#3d3d3d] bg-[#2a2a2a] px-2.5 py-1.5 font-semibold text-white"
+          >
+            <option value="전체">상태: 전체</option>
+            {STATUS_OPTIONS.map((st) => (
+              <option key={st} value={st}>
+                상태: {st}
+              </option>
+            ))}
+          </select>
+
+          {/* Zone별 보기 */}
+          <select
+            value={zoneFilter}
+            onChange={(e) => setZoneFilter(e.target.value)}
+            className="rounded-lg border border-[#3d3d3d] bg-[#2a2a2a] px-2.5 py-1.5 font-semibold text-white"
+          >
+            {ZONE_OPTIONS.map((z) => (
+              <option key={z} value={z}>
+                Zone: {z}
+              </option>
+            ))}
+          </select>
+
+          {hasActiveFilter && (
+            <button
+              type="button"
+              onClick={() => {
+                setCardFilter('전체');
+                setStatusFilter('전체');
+                setZoneFilter('전체');
+              }}
+              className="rounded-lg border border-[#444] bg-[#333] px-2.5 py-1.5 font-semibold text-neutral-200 hover:bg-[#3f3f3f]"
+            >
+              필터 초기화
+            </button>
+          )}
         </div>
       </header>
 
@@ -624,106 +691,116 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
             </div>
 
             <div className="divide-y divide-[#292929]">
-              {gantt.items.map((row) => {
-                const {
-                  card,
-                  isChild,
-                  childCount,
-                  expanded,
-                  hasDates,
-                  leftPct,
-                  widthPct,
-                  dateText,
-                  pct,
-                  status,
-                  segments,
-                } = row;
-                const showSegmented = status === 'Closed' && segments.length > 0;
+              {gantt.items.length === 0 ? (
+                <div className="p-8 text-center text-xs text-neutral-400">
+                  선택한 조건에 맞는 작업카드가 없습니다.
+                </div>
+              ) : (
+                gantt.items.map((row) => {
+                  const {
+                    card,
+                    isChild,
+                    childCount,
+                    expanded,
+                    hasDates,
+                    leftPct,
+                    widthPct,
+                    dateText,
+                    pct,
+                    status,
+                    segments,
+                  } = row;
+                  const showSegmented = status === 'Closed' && segments.length > 0;
 
-                return (
-                  <div
-                    key={card.id}
-                    onClick={() => setPickedId(card.id)}
-                    className={`grid cursor-pointer grid-cols-12 items-center gap-2 px-3 py-2 text-xs ${
-                      pickedId === card.id ? 'bg-[#2a3342]' : 'hover:bg-[#262626]'
-                    }`}
-                  >
-                    <div className={`col-span-4 min-w-0 ${isChild ? 'pl-5' : ''}`}>
-                      <div className="flex items-center gap-1.5">
-                        {!isChild && childCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleRow(card.id);
-                            }}
-                            className="rounded border border-[#3d3d3d] bg-[#2c2c2c] px-1.5 py-0.5 text-[10px] font-bold text-neutral-200"
-                          >
-                            {expanded ? '▼' : '▶'} {childCount}
-                          </button>
-                        )}
-                        {isChild && <span className="text-sky-400">└</span>}
-                        <span className="truncate font-bold text-white">{card.card_no}</span>
-                        {isCdfCard(card) && (
-                          <span className="rounded bg-rose-900/80 px-1.5 py-0.5 text-[10px] font-bold text-rose-200">
-                            CDF
+                  return (
+                    <div
+                      key={card.id}
+                      onClick={() => setPickedId(card.id)}
+                      className={`grid cursor-pointer grid-cols-12 items-center gap-2 px-3 py-2 text-xs ${
+                        pickedId === card.id ? 'bg-[#2a3342]' : 'hover:bg-[#262626]'
+                      }`}
+                    >
+                      <div className={`col-span-4 min-w-0 ${isChild ? 'pl-5' : ''}`}>
+                        <div className="flex items-center gap-1.5">
+                          {!isChild && childCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleRow(card.id);
+                              }}
+                              className="rounded border border-[#3d3d3d] bg-[#2c2c2c] px-1.5 py-0.5 text-[10px] font-bold text-neutral-200"
+                            >
+                              {expanded ? '▼' : '▶'} {childCount}
+                            </button>
+                          )}
+                          {isChild && <span className="text-sky-400">└</span>}
+                          <span className="truncate font-bold text-white">{card.card_no}</span>
+                          {isCdfCard(card) && (
+                            <span className="rounded bg-rose-900/80 px-1.5 py-0.5 text-[10px] font-bold text-rose-200">
+                              CDF
+                            </span>
+                          )}
+                          <span className="rounded bg-[#2f2f2f] px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
+                            {pct}%
                           </span>
-                        )}
-                        <span className="rounded bg-[#2f2f2f] px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
-                          {pct}%
-                        </span>
+                        </div>
+                        <div className="truncate text-[11px] text-neutral-400">
+                          {card.description}
+                        </div>
                       </div>
-                      <div className="truncate text-[11px] text-neutral-400">{card.description}</div>
-                    </div>
 
-                    <div className="col-span-2 text-[11px]">
-                      <div className="font-bold text-sky-200">{dateText}</div>
-                      <div className="text-[10px] text-neutral-400">{status}</div>
-                    </div>
+                      <div className="col-span-2 text-[11px]">
+                        <div className="font-bold text-sky-200">{dateText}</div>
+                        <div className="text-[10px] text-neutral-400">
+                          {status} · {card.zone || '-'}
+                        </div>
+                      </div>
 
-                    <div className="col-span-6">
-                      <div className="relative h-6 w-full overflow-hidden rounded-md bg-[#2b2b2b]">
-                        {hasDates ? (
-                          <div
-                            style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                            className="absolute top-0.5 flex h-5 overflow-hidden rounded"
-                          >
-                            {showSegmented ? (
-                              segments.map((seg, idx) => {
-                                const bg =
-                                  seg.status === 'Hold'
-                                    ? 'bg-amber-500 text-neutral-950'
-                                    : seg.status === 'QA대기'
-                                    ? 'bg-purple-500 text-white'
-                                    : 'bg-emerald-600 text-white';
-                                return (
-                                  <div
-                                    key={`${card.id}-seg-${idx}`}
-                                    style={{ width: `${seg.widthPct}%` }}
-                                    title={`${seg.label}${seg.reason ? ` · ${seg.reason}` : ''}`}
-                                    className={`flex h-full items-center justify-center truncate px-1 text-[10px] font-bold ${bg}`}
-                                  >
-                                    {idx === 0 ? `${dateText} · ${pct}%` : seg.status}
-                                  </div>
-                                );
-                              })
-                            ) : (
-                              <div className="flex h-full w-full items-center justify-between bg-sky-600 px-2 text-[10px] font-bold text-white">
-                                <span className="truncate">{dateText}</span>
-                                <span className="ml-1 shrink-0">{pct}%</span>
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <div className="flex h-full items-center px-2 text-[10px] text-neutral-500">
-                            날짜 미입력
-                          </div>
-                        )}
+                      <div className="col-span-6">
+                        <div className="relative h-6 w-full overflow-hidden rounded-md bg-[#2b2b2b]">
+                          {hasDates ? (
+                            <div
+                              style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                              className="absolute top-0.5 flex h-5 overflow-hidden rounded"
+                            >
+                              {showSegmented ? (
+                                segments.map((seg, idx) => {
+                                  const bg =
+                                    seg.status === 'Hold'
+                                      ? 'bg-amber-500 text-neutral-950'
+                                      : seg.status === 'QA대기'
+                                      ? 'bg-purple-500 text-white'
+                                      : 'bg-emerald-600 text-white';
+                                  return (
+                                    <div
+                                      key={`${card.id}-seg-${idx}`}
+                                      style={{ width: `${seg.widthPct}%` }}
+                                      title={`${seg.label}${seg.reason ? ` · ${seg.reason}` : ''}`}
+                                      className={`flex h-full items-center justify-center truncate px-1 text-[10px] font-bold ${bg}`}
+                                    >
+                                      {idx === 0 ? `${dateText} · ${pct}%` : seg.status}
+                                    </div>
+                                  );
+                                })
+                              ) : (
+                                <div className="flex h-full w-full items-center justify-between bg-sky-600 px-2 text-[10px] font-bold text-white">
+                                  <span className="truncate">{dateText}</span>
+                                  <span className="ml-1 shrink-0">{pct}%</span>
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="flex h-full items-center px-2 text-[10px] text-neutral-500">
+                              날짜 미입력
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
           </div>
         </div>
@@ -807,6 +884,11 @@ export default function App() {
   const [checklists, setChecklists] = useState({});
   const [selectedCardIds, setSelectedCardIds] = useState([]);
 
+  // 선택한 카드를 다른 호기로 넘기기 모달 상태
+  const [showCopyAircraftModal, setShowCopyAircraftModal] = useState(false);
+  const [targetCopyAircraft, setTargetCopyAircraft] = useState('');
+  const [copyingToAircraft, setCopyingToAircraft] = useState(false);
+
   // 상단 [보기/도구] 및 카드별 [+ 추가 / 순서 / ⋯] 메뉴 상태
   const [showToolsMenu, setShowToolsMenu] = useState(false);
   const [openMainMenuCardId, setOpenMainMenuCardId] = useState(null);
@@ -833,6 +915,7 @@ export default function App() {
     cdfNumbers: [],
   });
 
+  // 기본 접힘 상태 유지 ({} 일 때 모든 카드 접힘)
   const [expandedParentIds, setExpandedParentIds] = useState({});
   const [expandedChildIds, setExpandedChildIds] = useState({});
 
@@ -975,20 +1058,24 @@ export default function App() {
     }
   };
 
+  // 기본 접힘 상태 유지
   const toggleExpandParent = useCallback((id) => {
-    setExpandedParentIds((prev) => ({ ...prev, [id]: prev[id] === false ? true : false }));
+    setExpandedParentIds((prev) => ({ ...prev, [id]: !prev[id] }));
   }, []);
 
   const isParentExpanded = useCallback(
-    (id) => expandedParentIds[id] !== false,
+    (id) => !!expandedParentIds[id],
     [expandedParentIds]
   );
 
   const toggleExpandChild = useCallback((id) => {
-    setExpandedChildIds((prev) => ({ ...prev, [id]: prev[id] === false ? true : false }));
+    setExpandedChildIds((prev) => ({ ...prev, [id]: !prev[id] }));
   }, []);
 
-  const isChildExpanded = useCallback((id) => expandedChildIds[id] !== false, [expandedChildIds]);
+  const isChildExpanded = useCallback(
+    (id) => !!expandedChildIds[id],
+    [expandedChildIds]
+  );
 
   const handleToggleDetailDrawer = (cardId) => {
     setOpenDetailCardId((prev) => (prev === cardId ? null : cardId));
@@ -999,6 +1086,189 @@ export default function App() {
       prev.includes(cardId) ? prev.filter((id) => id !== cardId) : [...prev, cardId]
     );
   }, []);
+
+  const openCopyToAircraftModal = () => {
+    if (selectedCardIds.length === 0) return;
+    const otherAircrafts = aircraftList.filter((ac) => ac !== activeAircraft);
+    if (otherAircrafts.length === 0) {
+      setErrorMsg('넘길 대상 호기가 없습니다. 상단에서 먼저 호기를 추가해 주세요.');
+      return;
+    }
+    setTargetCopyAircraft(otherAircrafts[0]);
+    setErrorMsg('');
+    setShowCopyAircraftModal(true);
+  };
+
+  const handleCopySelectedCardsToAircraft = async (e) => {
+    e.preventDefault();
+    if (copyingToAircraft || selectedCardIds.length === 0 || !targetCopyAircraft) return;
+
+    setCopyingToAircraft(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    try {
+      const selectedSet = new Set(selectedCardIds);
+      const targetMap = new Map();
+
+      for (const c of cards) {
+        if (selectedSet.has(c.id)) {
+          targetMap.set(c.id, c);
+          if (!c.parent_id) {
+            for (const kid of cards) {
+              if (kid.parent_id === c.id) {
+                targetMap.set(kid.id, kid);
+                for (const grandKid of cards) {
+                  if (grandKid.parent_id === kid.id) {
+                    targetMap.set(grandKid.id, grandKid);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const cardsToCopy = Array.from(targetMap.values());
+
+      const { data: destExisting, error: destErr } = await supabase
+        .from('job_cards')
+        .select('id, card_no, parent_id, sort_order')
+        .eq('aircraft_no', targetCopyAircraft);
+
+      if (destErr) throw destErr;
+
+      let nextMainOrder = Math.max(
+        0,
+        ...(destExisting || [])
+          .filter((c) => !c.parent_id)
+          .map((c) => Number(c.sort_order) || 0)
+      );
+
+      const oldToNewId = new Map();
+      const parents = cardsToCopy.filter((c) => !c.parent_id).sort(sortCardsByOrder);
+      const level1Children = cardsToCopy
+        .filter(
+          (c) =>
+            c.parent_id &&
+            targetMap.has(c.parent_id) &&
+            !targetMap.get(c.parent_id).parent_id
+        )
+        .sort(sortCardsByOrder);
+      const level2OrOrphanChildren = cardsToCopy
+        .filter((c) => c.parent_id && !level1Children.some((l1) => l1.id === c.id))
+        .sort(sortCardsByOrder);
+
+      for (const p of parents) {
+        nextMainOrder += 1;
+        const { data: insertedP, error: pErr } = await supabase
+          .from('job_cards')
+          .insert([
+            {
+              aircraft_no: targetCopyAircraft,
+              parent_id: null,
+              wbs: String(nextMainOrder),
+              zone: p.zone || 'Center Tank',
+              sta: p.sta || '',
+              bl: p.bl || '',
+              assignee: '',
+              card_no: p.card_no,
+              description: p.description,
+              status: '대기',
+              delay_tag: '없음',
+              delay_sub: '해당없음',
+              next_ac_improve: !!p.next_ac_improve,
+              actual_start: null,
+              hold_start: null,
+              close_date: null,
+              note: `[${activeAircraft}에서 복사됨]`,
+              status_history: [],
+              sort_order: nextMainOrder,
+            },
+          ])
+          .select()
+          .single();
+
+        if (pErr) throw pErr;
+        oldToNewId.set(p.id, insertedP.id);
+      }
+
+      for (const ch of [...level1Children, ...level2OrOrphanChildren]) {
+        const mappedParentId = oldToNewId.get(ch.parent_id) || null;
+        const { data: insertedC, error: cErr } = await supabase
+          .from('job_cards')
+          .insert([
+            {
+              aircraft_no: targetCopyAircraft,
+              parent_id: mappedParentId,
+              wbs: ch.wbs || null,
+              zone: ch.zone || 'Center Tank',
+              sta: ch.sta || '',
+              bl: ch.bl || '',
+              assignee: '',
+              card_no: ch.card_no,
+              description: ch.description,
+              status: '대기',
+              delay_tag: '없음',
+              delay_sub: '해당없음',
+              next_ac_improve: !!ch.next_ac_improve,
+              actual_start: null,
+              hold_start: null,
+              close_date: null,
+              note: `[${activeAircraft}에서 복사됨]`,
+              status_history: [],
+              sort_order: Number(ch.sort_order) || 1,
+            },
+          ])
+          .select()
+          .single();
+
+        if (cErr) throw cErr;
+        oldToNewId.set(ch.id, insertedC.id);
+      }
+
+      const itemPayloads = [];
+      for (const c of cardsToCopy) {
+        const newCardId = oldToNewId.get(c.id);
+        if (!newCardId) continue;
+        for (const it of checklists[c.id] || []) {
+          itemPayloads.push({
+            card_id: newCardId,
+            title: it.title,
+            caution: it.caution || null,
+            is_done: false,
+            completed_by: '',
+            completed_at: null,
+            sort_order: it.sort_order || 1,
+          });
+        }
+      }
+
+      if (itemPayloads.length > 0) {
+        const { error: itemErr } = await supabase
+          .from('card_checklist_items')
+          .insert(itemPayloads);
+        if (itemErr) throw itemErr;
+      }
+
+      await writeLog({
+        cardNo: 'COPY-AC',
+        actionType: 'STATUS',
+        detail: `${activeAircraft} → ${targetCopyAircraft} 카드 ${cardsToCopy.length}건 복사 (상태/일정/체크 초기화)`,
+      });
+
+      setShowCopyAircraftModal(false);
+      setSelectedCardIds([]);
+      setNoticeMsg(
+        `${activeAircraft}에서 선택한 카드 ${cardsToCopy.length}건을 '${targetCopyAircraft}'로 넘겼습니다.`
+      );
+    } catch (err) {
+      console.error('타 호기 복사 오류:', err);
+      setErrorMsg(err.message || '다른 호기로 카드를 넘기는 중 오류가 발생했습니다.');
+    } finally {
+      setCopyingToAircraft(false);
+    }
+  };
 
   const pushDeletedSnapshot = (entry) => {
     setDeletedTrash((prev) => {
@@ -1098,6 +1368,8 @@ export default function App() {
   const loadAircraftWorkspace = useCallback(async (aircraftNo) => {
     setLoading(true);
     setErrorMsg('');
+    setExpandedParentIds({});
+    setExpandedChildIds({});
 
     try {
       const { data: allAircraftRows } = await supabase.from('job_cards').select('aircraft_no');
@@ -1505,7 +1777,7 @@ export default function App() {
       try {
         await supabase.from('activity_logs').delete().eq('aircraft_no', target);
       } catch {
-        // 로그 테이블 스키마 차이로 인한 삭제 중단은 무시
+        // 무시
       }
 
       const remaining = aircraftList.filter((ac) => ac !== target);
@@ -1530,6 +1802,7 @@ export default function App() {
     setStatusFilter('전체');
     setSearchQuery('');
     setSelectedCardIds([]);
+    setShowCopyAircraftModal(false);
     setOpenDetailCardId(null);
     setShowNewCardForm(false);
     setShowCdfModal(false);
@@ -1704,76 +1977,6 @@ export default function App() {
       setErrorMsg(err.message || 'CDF 카드 생성 중 오류가 발생했습니다.');
     } finally {
       setCreatingCdf(false);
-    }
-  };
-
-  const handleImportRecurringR01Cards = async () => {
-    setErrorMsg('');
-    setNoticeMsg('');
-
-    try {
-      const { data: sourceCards, error } = await supabase
-        .from('job_cards')
-        .select('*')
-        .eq('next_ac_improve', true)
-        .neq('aircraft_no', activeAircraft);
-
-      if (error) throw error;
-
-      const existingNos = new Set(
-        cards.map((c) => String(c.card_no || '').trim().toUpperCase())
-      );
-
-      const candidates = (sourceCards || []).filter((src) => {
-        const noUpper = String(src.card_no || '').trim().toUpperCase();
-        return noUpper && !existingNos.has(noUpper);
-      });
-
-      if (candidates.length === 0) {
-        setNoticeMsg(`${activeAircraft}에 새로 가져올 이전 호기 반복 R01 카드가 없습니다.`);
-        return;
-      }
-
-      let nextOrder = Math.max(0, ...mainCards.map((c) => Number(c.sort_order) || 0));
-      const inserts = candidates.map((src) => {
-        nextOrder += 1;
-        return {
-          aircraft_no: activeAircraft,
-          parent_id: null,
-          wbs: String(nextOrder),
-          zone: src.zone || 'Center Tank',
-          sta: src.sta || '',
-          bl: src.bl || '',
-          assignee: '',
-          card_no: src.card_no,
-          description: src.description,
-          status: '대기',
-          delay_tag: '없음',
-          delay_sub: '해당없음',
-          next_ac_improve: true,
-          note: `[이전 호기 ${src.aircraft_no} 반복 R01 기본 반영]`,
-          status_history: [],
-          sort_order: nextOrder,
-        };
-      });
-
-      const { data: created, error: insErr } = await supabase
-        .from('job_cards')
-        .insert(inserts)
-        .select();
-
-      if (insErr) throw insErr;
-
-      setCards((prev) => [...prev, ...(created || [])]);
-      await writeLog({
-        cardNo: 'RECUR-R01',
-        actionType: 'STATUS',
-        detail: `${activeAircraft} 이전 호기 반복 R01 ${inserts.length}건 기본 반영`,
-      });
-      setNoticeMsg(`이전 호기 반복 R01 카드 ${inserts.length}건을 ${activeAircraft}에 반영했습니다.`);
-    } catch (err) {
-      console.error('반복 R01 반영 오류:', err);
-      setErrorMsg(err.message || '반복 R01 카드를 불러오는 중 오류가 발생했습니다.');
     }
   };
 
@@ -2746,7 +2949,7 @@ export default function App() {
         <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
           <div>
             <span className="font-bold text-blue-700">{targetCard.card_no}</span>{' '}
-            <span className="font-semibold text-slate-800">체크리스트 & 상세정보</span>
+            <span className="font-semibold text-slate-800">체크리스트 &amp; 상세정보</span>
           </div>
           <button
             type="button"
@@ -2986,7 +3189,7 @@ export default function App() {
               checked={!!editForm.next_ac_improve}
               onChange={(e) => setEditForm((p) => ({ ...p, next_ac_improve: e.target.checked }))}
             />
-            <span>차기 호기 개선 반영 (이전 호기 반복 R01 대상)</span>
+            <span>차기 호기 개선 반영</span>
           </label>
 
           <div>
@@ -3073,6 +3276,75 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
+      {/* 선택 카드 다른 호기로 넘기기 모달 */}
+      {showCopyAircraftModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <form
+            onSubmit={handleCopySelectedCardsToAircraft}
+            className="w-full max-w-md space-y-3 rounded-2xl border border-sky-200 bg-white p-5 text-xs shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  선택 카드 ({selectedCardIds.length}개) 다른 호기로 넘기기
+                </h3>
+                <p className="text-slate-500">
+                  현재 <strong>{activeAircraft}</strong>의 선택 카드를 대상 호기에{' '}
+                  <strong>대기</strong> 상태로 복사합니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={copyingToAircraft}
+                onClick={() => setShowCopyAircraftModal(false)}
+                className="rounded border border-slate-300 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-100"
+              >
+                닫기
+              </button>
+            </div>
+
+            <div>
+              <label className="mb-1 block font-semibold text-slate-700">넘길 대상 호기 선택</label>
+              <select
+                value={targetCopyAircraft}
+                onChange={(e) => setTargetCopyAircraft(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold"
+              >
+                {aircraftList
+                  .filter((ac) => ac !== activeAircraft)
+                  .map((ac) => (
+                    <option key={ac} value={ac}>
+                      {ac}
+                    </option>
+                  ))}
+              </select>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+              · 착수일, 보류일, 종료일, 지연 이력 및 체크 완료 내역은 모두 초기화된 상태로 넘어갑니다.
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={copyingToAircraft}
+                onClick={() => setShowCopyAircraftModal(false)}
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 font-bold text-slate-700 hover:bg-slate-100"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                disabled={copyingToAircraft}
+                className="rounded-lg bg-sky-600 px-4 py-1.5 font-bold text-white hover:bg-sky-700 disabled:opacity-50"
+              >
+                {copyingToAircraft ? '복사 중...' : `${targetCopyAircraft}로 넘기기`}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* CDF 생성 모달 */}
       {showCdfModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
@@ -3084,7 +3356,8 @@ export default function App() {
               <div>
                 <h3 className="text-base font-bold text-slate-900">[{activeAircraft}] CDF 생성</h3>
                 <p className="text-slate-500">
-                  연계 원본 카드에 <strong>CDF</strong> 표기가 생기고, 그 아래 <strong>하위 CDF 카드</strong>가 생성됩니다.
+                  연계 원본 카드에 <strong>CDF</strong> 표기가 생기고, 그 아래{' '}
+                  <strong>하위 CDF 카드</strong>가 생성됩니다.
                 </p>
               </div>
               <button
@@ -3191,9 +3464,10 @@ export default function App() {
             {closeGuardModal.unclosedItems.length > 0 ? (
               <div className="space-y-1 rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-950">
                 <div className="font-bold">
-                  아직 Closed 되지 않은 하위 CDF / R카드가 {closeGuardModal.unclosedItems.length}건 있습니다:
+                  아직 Closed 되지 않은 하위 CDF / R카드가 {closeGuardModal.unclosedItems.length}건
+                  있습니다:
                 </div>
-                <div className="max-h-32 overflow-y-auto space-y-0.5 pt-1">
+                <div className="max-h-32 space-y-0.5 overflow-y-auto pt-1">
                   {closeGuardModal.unclosedItems.map((item) => (
                     <div key={item.id}>
                       · <strong>{item.card_no}</strong> ({item.status}) — {item.description}
@@ -3368,7 +3642,7 @@ export default function App() {
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-slate-900">
-                [{activeAircraft}] 카드 & 공정 일괄등록
+                [{activeAircraft}] 카드 &amp; 공정 일괄등록
               </h3>
               <button
                 type="button"
@@ -3512,9 +3786,7 @@ export default function App() {
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-red-700">
-                {deleteModal.secondStepConfirmed
-                  ? '2차 최종 삭제 확인'
-                  : '삭제 전 경고 안내 (1차)'}
+                {deleteModal.secondStepConfirmed ? '2차 최종 삭제 확인' : '삭제 전 경고 안내 (1차)'}
               </h3>
               <span className="rounded bg-red-100 px-2 py-0.5 font-bold text-red-800">
                 {deleteModal.kind === 'checklist'
@@ -3528,16 +3800,19 @@ export default function App() {
                 <div className="font-bold">대상 카드: [{deleteModal.card?.card_no}]</div>
                 <div className="font-semibold">세부항목: {deleteModal.item?.title}</div>
                 <p className="text-[11px] leading-relaxed">
-                  선택한 세부항목 1개만 삭제됩니다. (삭제 후 <strong>보기/도구 &gt; 삭제 복구</strong>에서 되돌릴 수 있습니다.)
+                  선택한 세부항목 1개만 삭제됩니다. (삭제 후{' '}
+                  <strong>보기/도구 &gt; 삭제 복구</strong>에서 되돌릴 수 있습니다.)
                 </p>
               </div>
             ) : (
               <div className="space-y-1.5 rounded-xl border border-red-200 bg-red-50 p-3 text-red-900">
                 <div className="font-bold">
                   선택된 카드 {deleteModal.selectedCards.length}개
-                  {deleteModal.childCount > 0 ? ` (+ 연결된 하위카드 ${deleteModal.childCount}개)` : ''}
+                  {deleteModal.childCount > 0
+                    ? ` (+ 연결된 하위카드 ${deleteModal.childCount}개)`
+                    : ''}
                 </div>
-                <div className="max-h-28 overflow-y-auto rounded bg-white/80 px-2 py-1.5 text-[11px] text-slate-800">
+                <div className="max-h-28 space-y-0.5 overflow-y-auto rounded bg-white/80 px-2 py-1.5 text-[11px] text-slate-800">
                   {deleteModal.selectedCards.map((c) => (
                     <div key={c.id} className="truncate">
                       · [{c.card_no}] {c.description}
@@ -3545,14 +3820,16 @@ export default function App() {
                   ))}
                 </div>
                 <p className="text-[11px] leading-relaxed">
-                  선택한 카드 및 관련 세부항목 <strong>{deleteModal.checklistCount}건</strong>이 삭제됩니다. (<strong>보기/도구 &gt; 삭제 복구</strong>에서 되돌릴 수 있습니다.)
+                  선택한 카드 및 관련 세부항목 <strong>{deleteModal.checklistCount}건</strong>이
+                  삭제됩니다. (<strong>보기/도구 &gt; 삭제 복구</strong>에서 되돌릴 수 있습니다.)
                 </p>
               </div>
             )}
 
             {deleteModal.secondStepConfirmed && (
               <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 font-semibold text-amber-900">
-                2차 확인입니다. 정말 삭제하시겠습니까? (실수 시 보기/도구 &gt; 삭제 복구에서 되돌릴 수 있습니다)
+                2차 확인입니다. 정말 삭제하시겠습니까? (실수 시 보기/도구 &gt; 삭제 복구에서
+                되돌릴 수 있습니다)
               </div>
             )}
 
@@ -3658,12 +3935,13 @@ export default function App() {
             <div>
               <div className="text-sm font-bold">{activeAircraft} 작업카드 관리</div>
               <div className="text-xs text-slate-500">
-                메인 액션으로 카드·CDF·일괄등록을 처리하고, 기타 도구는 <strong>보기/도구</strong>에서 열 수 있습니다.
+                메인 액션으로 카드·CDF·일괄등록을 처리하고, 기타 도구는{' '}
+                <strong>보기/도구</strong>에서 열 수 있습니다.
               </div>
             </div>
 
             <div className="relative flex flex-wrap items-center gap-2">
-              {/* 메인 액션 3개: 카드추가, CDF생성, 일괄등록 */}
+              {/* 메인 액션: 카드추가, CDF생성, 일괄등록 */}
               <button
                 type="button"
                 onClick={() => {
@@ -3694,15 +3972,25 @@ export default function App() {
                 일괄등록
               </button>
 
-              {/* 선택 시에만 나타나는 선택 삭제 */}
+              {/* 선택 시에만 나타나는 다른 호기로 넘기기 & 선택 삭제 */}
               {selectedCardIds.length > 0 && (
-                <button
-                  type="button"
-                  onClick={openSelectedCardsDeleteModal}
-                  className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2 text-sm font-semibold text-red-700 hover:bg-red-100"
-                >
-                  선택 삭제 ({selectedCardIds.length})
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={openCopyToAircraftModal}
+                    className="rounded-lg border border-sky-300 bg-sky-50 px-3.5 py-2 text-sm font-semibold text-sky-800 hover:bg-sky-100"
+                  >
+                    다른 호기로 넘기기 ({selectedCardIds.length})
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={openSelectedCardsDeleteModal}
+                    className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2 text-sm font-semibold text-red-700 hover:bg-red-100"
+                  >
+                    선택 삭제 ({selectedCardIds.length})
+                  </button>
+                </>
               )}
 
               {/* 보기/도구 메뉴: 간트차트 열기, 담당자 관리, 삭제 복구 */}
@@ -3750,17 +4038,6 @@ export default function App() {
                     className="w-full rounded-lg px-3 py-2 text-left font-semibold text-amber-800 hover:bg-amber-50"
                   >
                     삭제 복구 ({trashForActiveAircraft.length})
-                  </button>
-                  <div className="my-1 border-t border-slate-100" />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowToolsMenu(false);
-                      handleImportRecurringR01Cards();
-                    }}
-                    className="w-full rounded-lg px-3 py-2 text-left font-semibold text-indigo-700 hover:bg-indigo-50"
-                  >
-                    이전 호기 반복 R01 불러오기
                   </button>
                 </div>
               )}
@@ -4267,9 +4544,7 @@ export default function App() {
                                 ? 'border-rose-200/90 bg-rose-50/45'
                                 : 'border-slate-200/80 bg-slate-50'
                             } ${
-                              isChildDetailOpen
-                                ? 'bg-blue-50/70 ring-1 ring-blue-300'
-                                : ''
+                              isChildDetailOpen ? 'bg-blue-50/70 ring-1 ring-blue-300' : ''
                             }`}
                           >
                             <div className="flex flex-wrap items-start justify-between gap-2">
@@ -4286,7 +4561,9 @@ export default function App() {
                                     type="button"
                                     onClick={() => toggleExpandChild(child.id)}
                                     className="mt-0.5 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
-                                    title={childExpanded ? '세부항목/연계 접기' : '세부항목/연계 펼치기'}
+                                    title={
+                                      childExpanded ? '세부항목/연계 접기' : '세부항목/연계 펼치기'
+                                    }
                                   >
                                     {childExpanded ? '▼' : '▶'} {items.length + childRSubCards.length}
                                   </button>
@@ -4458,7 +4735,10 @@ export default function App() {
                                     type="text"
                                     value={inlineChildForm.description}
                                     onChange={(e) =>
-                                      setInlineChildForm((p) => ({ ...p, description: e.target.value }))
+                                      setInlineChildForm((p) => ({
+                                        ...p,
+                                        description: e.target.value,
+                                      }))
                                     }
                                     placeholder="R카드 작업 내용"
                                     className="rounded border border-slate-300 bg-white px-2.5 py-1.5 sm:col-span-2"

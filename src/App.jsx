@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase } from './lib/supabase';
 
 const DEFAULT_AIRCRAFTS = ['1호기', '2호기'];
-const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'QA대기', 'Closed'];
+const STATUS_OPTIONS = ['대기', '진행중', 'Hold', 'Closed'];
 const ZONE_OPTIONS = ['전체', 'Center Tank', 'Pressure Deck', 'Wheel Well'];
 const CARD_ZONE_OPTIONS = ['Center Tank', 'Pressure Deck', 'Wheel Well'];
 
@@ -80,7 +80,6 @@ function checkedDateTime(iso) {
 function calcProgressPct(doneCount, totalCount, status) {
   if (totalCount > 0) return Math.round((doneCount / totalCount) * 100);
   if (status === 'Closed') return 100;
-  if (status === 'QA대기') return 80;
   if (status === '진행중') return 30;
   return 0;
 }
@@ -172,12 +171,23 @@ function getWorkStageLabel(doneCount, totalCount, status) {
   if (pct < 40) return `초기 분해/점검 (${pct}% · ${doneCount}/${totalCount})`;
   if (pct < 80) return `조립/체결 진행중 (${pct}% · ${doneCount}/${totalCount})`;
   if (pct < 100) return `마무리/검사 직전 (${pct}% · ${doneCount}/${totalCount})`;
-  return `체크 완료 · QA/종료 대기 (100% · ${doneCount}/${totalCount})`;
+  return `체크 완료 · 종료 대기 (100% · ${doneCount}/${totalCount})`;
 }
 
 function getStatusDateSummary(card) {
   const parts = [];
   if (card.actual_start) parts.push(`착수 ${shortDate(card.actual_start)}`);
+  if (card.status === 'Hold' && (card.delay_start || card.hold_start)) {
+    parts.push(`Hold ${shortDate(card.delay_start || card.hold_start)}~`);
+  } else if (card.delay_start || card.delay_end) {
+    parts.push(
+      `지연 ${shortDate(card.delay_start || card.delay_end)}${
+        card.delay_end && card.delay_end !== card.delay_start
+          ? `~${shortDate(card.delay_end)}`
+          : ''
+      }`
+    );
+  }
   if (card.close_date) parts.push(`종료 ${shortDate(card.close_date)}`);
   return parts.join(' · ');
 }
@@ -241,6 +251,32 @@ function sortCardsByOrder(a, b) {
   return String(a.card_no || '').localeCompare(String(b.card_no || ''));
 }
 
+function collectCardTree(allCards, rootIds) {
+  const byParent = new Map();
+  for (const c of allCards) {
+    if (!c.parent_id) continue;
+    if (!byParent.has(c.parent_id)) byParent.set(c.parent_id, []);
+    byParent.get(c.parent_id).push(c);
+  }
+
+  const collected = new Map();
+  const visit = (card) => {
+    if (!card || collected.has(card.id)) return;
+    collected.set(card.id, card);
+    const kids = byParent.get(card.id) || [];
+    for (const kid of kids) {
+      visit(kid);
+    }
+  };
+
+  const idSet = new Set(rootIds);
+  for (const c of allCards) {
+    if (idSet.has(c.id)) visit(c);
+  }
+
+  return Array.from(collected.values());
+}
+
 function addStatusHistory(card, nextStatus, info = {}) {
   const date = info.date || todayStr();
   const list = Array.isArray(card.status_history) ? [...card.status_history] : [];
@@ -265,7 +301,7 @@ function addStatusHistory(card, nextStatus, info = {}) {
       status: nextStatus,
       start: date,
       end: date,
-      tag: info.tag || '기타',
+      tag: info.tag || (nextStatus === 'Hold' ? '기타' : '없음'),
       reason: (info.reason || '').trim(),
     });
   }
@@ -286,7 +322,7 @@ function getClosedBarSegments(card, startRaw, endRaw) {
   const span = Math.max(dayMs, safeEnd - safeStart + dayMs);
 
   const history = Array.isArray(card.status_history) ? card.status_history : [];
-  const delays = history.filter((h) => h.status === 'Hold' || h.status === 'QA대기');
+  const delays = history.filter((h) => h.status === 'Hold');
 
   if (delays.length === 0) {
     return [{ status: '진행중', widthPct: 100, label: '지연 없음', reason: '' }];
@@ -336,7 +372,7 @@ function getClosedBarSegments(card, startRaw, endRaw) {
 function getDelayReasons(card) {
   const history = Array.isArray(card.status_history) ? card.status_history : [];
   const items = history
-    .filter((h) => h.status === 'Hold' || h.status === 'QA대기')
+    .filter((h) => h.status === 'Hold')
     .map((h, i) => ({
       id: `${h.status}-${i}`,
       status: h.status,
@@ -352,7 +388,7 @@ function getDelayReasons(card) {
     return [
       {
         id: 'legacy',
-        status: card.status === 'QA대기' ? 'QA대기' : 'Hold',
+        status: 'Hold',
         start: card.delay_start || card.hold_start || '',
         end: card.delay_end || card.close_date || '',
         tag: card.delay_tag,
@@ -494,9 +530,13 @@ function buildGanttModel(mainCards, childrenByParent, checklists, isExpanded) {
   };
 }
 
-function AssigneeSelect({ value, onChange, options, className = '' }) {
+function AssigneeSelect({ value, onChange, options, className = '', resetKey = '' }) {
   const [isCustom, setIsCustom] = useState(false);
   const hasLegacyOrCustomValue = Boolean(value && !options.includes(value));
+
+  useEffect(() => {
+    setIsCustom(false);
+  }, [resetKey]);
 
   if (isCustom) {
     return (
@@ -770,8 +810,6 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
                                   const bg =
                                     seg.status === 'Hold'
                                       ? 'bg-amber-500 text-neutral-950'
-                                      : seg.status === 'QA대기'
-                                      ? 'bg-purple-500 text-white'
                                       : 'bg-emerald-600 text-white';
                                   return (
                                     <div
@@ -815,7 +853,7 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
               <div className="mt-2 space-y-1.5">
                 <div className="font-bold text-amber-300">완료 후 지연 원인 요약</div>
                 {pickedRow.delays.length === 0 ? (
-                  <p className="text-neutral-400">지연/대기 사유 기록이 없습니다.</p>
+                  <p className="text-neutral-400">지연/보류 사유 기록이 없습니다.</p>
                 ) : (
                   pickedRow.delays.map((d) => (
                     <div
@@ -832,7 +870,7 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
               </div>
             ) : (
               <p className="mt-1.5 text-neutral-400">
-                Closed 완료 후 Hold / QA대기 구간 색 분절 및 지연 원인이 표시됩니다.
+                Closed 완료 후 Hold 구간 색 분절 및 지연 원인이 표시됩니다.
               </p>
             )}
           </section>
@@ -979,6 +1017,23 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
 
+  // 드롭다운 메뉴 바깥 클릭 시 닫기
+  useEffect(() => {
+    const hasOpenMenu =
+      showToolsMenu || openMainMenuCardId !== null || openSubMenuCardId !== null;
+    if (!hasOpenMenu) return undefined;
+
+    const handleDocClick = (e) => {
+      if (e.target.closest('[data-dropdown-root="true"]')) return;
+      setShowToolsMenu(false);
+      setOpenMainMenuCardId(null);
+      setOpenSubMenuCardId(null);
+    };
+
+    document.addEventListener('mousedown', handleDocClick);
+    return () => document.removeEventListener('mousedown', handleDocClick);
+  }, [showToolsMenu, openMainMenuCardId, openSubMenuCardId]);
+
   const assigneeOptions = useMemo(
     () => [...savedAssignees].sort((a, b) => a.localeCompare(b, 'ko')),
     [savedAssignees]
@@ -1098,6 +1153,25 @@ export default function App() {
     setShowCopyAircraftModal(true);
   };
 
+  const writeLog = useCallback(
+    async ({ cardId = null, cardNo, actionType, detail, actor = '현장작업자' }) => {
+      const { error } = await supabase.from('activity_logs').insert([
+        {
+          aircraft_no: activeAircraft,
+          card_id: cardId,
+          card_no: cardNo,
+          action_type: actionType,
+          detail,
+          actor,
+        },
+      ]);
+      if (error) {
+        console.warn('activity_logs 기록 실패:', error.message);
+      }
+    },
+    [activeAircraft]
+  );
+
   const handleCopySelectedCardsToAircraft = async (e) => {
     e.preventDefault();
     if (copyingToAircraft || selectedCardIds.length === 0 || !targetCopyAircraft) return;
@@ -1107,28 +1181,8 @@ export default function App() {
     setNoticeMsg('');
 
     try {
-      const selectedSet = new Set(selectedCardIds);
-      const targetMap = new Map();
-
-      for (const c of cards) {
-        if (selectedSet.has(c.id)) {
-          targetMap.set(c.id, c);
-          if (!c.parent_id) {
-            for (const kid of cards) {
-              if (kid.parent_id === c.id) {
-                targetMap.set(kid.id, kid);
-                for (const grandKid of cards) {
-                  if (grandKid.parent_id === kid.id) {
-                    targetMap.set(grandKid.id, grandKid);
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      const cardsToCopy = Array.from(targetMap.values());
+      const cardsToCopy = collectCardTree(cards, selectedCardIds);
+      const targetIdSet = new Set(cardsToCopy.map((c) => c.id));
 
       const { data: destExisting, error: destErr } = await supabase
         .from('job_cards')
@@ -1145,87 +1199,103 @@ export default function App() {
       );
 
       const oldToNewId = new Map();
-      const parents = cardsToCopy.filter((c) => !c.parent_id).sort(sortCardsByOrder);
-      const level1Children = cardsToCopy
-        .filter(
-          (c) =>
-            c.parent_id &&
-            targetMap.has(c.parent_id) &&
-            !targetMap.get(c.parent_id).parent_id
-        )
-        .sort(sortCardsByOrder);
-      const level2OrOrphanChildren = cardsToCopy
-        .filter((c) => c.parent_id && !level1Children.some((l1) => l1.id === c.id))
-        .sort(sortCardsByOrder);
+      const orderedToCopy = [...cardsToCopy].sort(sortCardsByOrder);
+      const pendingChildren = [];
 
-      for (const p of parents) {
-        nextMainOrder += 1;
-        const { data: insertedP, error: pErr } = await supabase
-          .from('job_cards')
-          .insert([
-            {
-              aircraft_no: targetCopyAircraft,
-              parent_id: null,
-              wbs: String(nextMainOrder),
-              zone: p.zone || 'Center Tank',
-              sta: p.sta || '',
-              bl: p.bl || '',
-              assignee: '',
-              card_no: p.card_no,
-              description: p.description,
-              status: '대기',
-              delay_tag: '없음',
-              delay_sub: '해당없음',
-              delay_start: null,
-              delay_end: null,
-              next_ac_improve: !!p.next_ac_improve,
-              actual_start: null,
-              close_date: null,
-              note: `[${activeAircraft}에서 복사됨]`,
-              status_history: [],
-              sort_order: nextMainOrder,
-            },
-          ])
-          .select()
-          .single();
+      for (const c of orderedToCopy) {
+        const isRootInSelection = !c.parent_id || !targetIdSet.has(c.parent_id);
+        if (isRootInSelection && !c.parent_id) {
+          nextMainOrder += 1;
+          const { data: insertedP, error: pErr } = await supabase
+            .from('job_cards')
+            .insert([
+              {
+                aircraft_no: targetCopyAircraft,
+                parent_id: null,
+                wbs: String(nextMainOrder),
+                zone: c.zone || 'Center Tank',
+                sta: c.sta || '',
+                bl: c.bl || '',
+                assignee: '',
+                card_no: c.card_no,
+                description: c.description,
+                status: '대기',
+                delay_tag: '없음',
+                delay_sub: '해당없음',
+                delay_start: null,
+                delay_end: null,
+                next_ac_improve: !!c.next_ac_improve,
+                actual_start: null,
+                close_date: null,
+                note: `[${activeAircraft}에서 복사됨]`,
+                status_history: [],
+                sort_order: nextMainOrder,
+              },
+            ])
+            .select()
+            .single();
 
-        if (pErr) throw pErr;
-        oldToNewId.set(p.id, insertedP.id);
+          if (pErr) throw pErr;
+          oldToNewId.set(c.id, insertedP.id);
+        } else {
+          pendingChildren.push(c);
+        }
       }
 
-      for (const ch of [...level1Children, ...level2OrphanChildren]) {
-        const mappedParentId = oldToNewId.get(ch.parent_id) || null;
-        const { data: insertedC, error: cErr } = await supabase
-          .from('job_cards')
-          .insert([
-            {
-              aircraft_no: targetCopyAircraft,
-              parent_id: mappedParentId,
-              wbs: ch.wbs || null,
-              zone: ch.zone || 'Center Tank',
-              sta: ch.sta || '',
-              bl: ch.bl || '',
-              assignee: '',
-              card_no: ch.card_no,
-              description: ch.description,
-              status: '대기',
-              delay_tag: '없음',
-              delay_sub: '해당없음',
-              delay_start: null,
-              delay_end: null,
-              next_ac_improve: !!ch.next_ac_improve,
-              actual_start: null,
-              close_date: null,
-              note: `[${activeAircraft}에서 복사됨]`,
-              status_history: [],
-              sort_order: Number(ch.sort_order) || 1,
-            },
-          ])
-          .select()
-          .single();
+      // 부모가 먼저 생성되도록 다중 패스로 하위/손자 카드 삽입
+      let remaining = [...pendingChildren];
+      let guard = 0;
+      while (remaining.length > 0 && guard < 10) {
+        guard += 1;
+        const nextRemaining = [];
+        for (const ch of remaining) {
+          const parentInBatch = ch.parent_id && targetIdSet.has(ch.parent_id);
+          const mappedParentId = parentInBatch ? oldToNewId.get(ch.parent_id) : null;
 
-        if (cErr) throw cErr;
-        oldToNewId.set(ch.id, insertedC.id);
+          if (parentInBatch && !mappedParentId) {
+            nextRemaining.push(ch);
+            continue;
+          }
+
+          let nextOrder = Number(ch.sort_order) || 1;
+          if (!parentInBatch) {
+            nextMainOrder += 1;
+            nextOrder = nextMainOrder;
+          }
+
+          const { data: insertedC, error: cErr } = await supabase
+            .from('job_cards')
+            .insert([
+              {
+                aircraft_no: targetCopyAircraft,
+                parent_id: mappedParentId,
+                wbs: parentInBatch ? ch.wbs || null : String(nextOrder),
+                zone: ch.zone || 'Center Tank',
+                sta: ch.sta || '',
+                bl: ch.bl || '',
+                assignee: '',
+                card_no: ch.card_no,
+                description: ch.description,
+                status: '대기',
+                delay_tag: '없음',
+                delay_sub: '해당없음',
+                delay_start: null,
+                delay_end: null,
+                next_ac_improve: !!ch.next_ac_improve,
+                actual_start: null,
+                close_date: null,
+                note: `[${activeAircraft}에서 복사됨]`,
+                status_history: [],
+                sort_order: nextOrder,
+              },
+            ])
+            .select()
+            .single();
+
+          if (cErr) throw cErr;
+          oldToNewId.set(ch.id, insertedC.id);
+        }
+        remaining = nextRemaining;
       }
 
       const itemPayloads = [];
@@ -1347,25 +1417,6 @@ export default function App() {
     });
   };
 
-  const writeLog = useCallback(
-    async ({ cardId = null, cardNo, actionType, detail, actor = '현장작업자' }) => {
-      const { error } = await supabase.from('activity_logs').insert([
-        {
-          aircraft_no: activeAircraft,
-          card_id: cardId,
-          card_no: cardNo,
-          action_type: actionType,
-          detail,
-          actor,
-        },
-      ]);
-      if (error) {
-        console.warn('activity_logs 기록 실패:', error.message);
-      }
-    },
-    [activeAircraft]
-  );
-
   const loadAircraftWorkspace = useCallback(async (aircraftNo) => {
     setLoading(true);
     setErrorMsg('');
@@ -1443,19 +1494,10 @@ export default function App() {
         const chosenCards = deleteModal.selectedCards;
         if (chosenCards.length === 0) return;
 
-        const targetMap = new Map();
-        for (const c of chosenCards) {
-          targetMap.set(c.id, c);
-          if (!c.parent_id) {
-            for (const kid of cards) {
-              if (kid.parent_id === c.id && !targetMap.has(kid.id)) {
-                targetMap.set(kid.id, kid);
-              }
-            }
-          }
-        }
-
-        const allToDelete = Array.from(targetMap.values());
+        const allToDelete = collectCardTree(
+          cards,
+          chosenCards.map((c) => c.id)
+        );
         const idsToDelete = allToDelete.map((c) => c.id);
         const childOnlyToDelete = allToDelete.filter((c) => !!c.parent_id);
         const mainOnlyToDelete = allToDelete.filter((c) => !c.parent_id);
@@ -1600,8 +1642,14 @@ export default function App() {
     setNoticeMsg('');
 
     try {
+      const targetAc = entry.aircraft_no || activeAircraft;
+      const { data: latestAcCards } = await supabase
+        .from('job_cards')
+        .select('id, card_no, parent_id')
+        .eq('aircraft_no', targetAc);
+      const currentAcCards = latestAcCards || cards;
+
       if (entry.kind === 'multi_cards') {
-        const targetAc = entry.aircraft_no || activeAircraft;
         const oldCards = Array.isArray(entry.cards) ? entry.cards : [];
         const oldItems = Array.isArray(entry.checklist_items) ? entry.checklist_items : [];
         const parentNoMap = entry.parent_card_no_map || {};
@@ -1631,10 +1679,10 @@ export default function App() {
           } = ch;
 
           const savedParentNo = parentNoMap[oldId] || '';
-          const existingParentInState =
-            cards.find((c) => c.id === oldParentId) ||
+          const existingParentInAc =
+            currentAcCards.find((c) => c.id === oldParentId) ||
             (savedParentNo
-              ? cards.find(
+              ? currentAcCards.find(
                   (c) =>
                     !c.parent_id &&
                     String(c.card_no || '').trim().toUpperCase() ===
@@ -1643,7 +1691,7 @@ export default function App() {
               : null);
 
           const resolvedParentId =
-            oldToNewCardId.get(oldParentId) || existingParentInState?.id || null;
+            oldToNewCardId.get(oldParentId) || existingParentInAc?.id || null;
 
           const { data: insertedC, error: cErr } = await supabase
             .from('job_cards')
@@ -1679,8 +1727,8 @@ export default function App() {
         });
       } else if (entry.kind === 'checklist') {
         const targetCard =
-          cards.find((c) => c.id === entry.card_id) ||
-          cards.find(
+          currentAcCards.find((c) => c.id === entry.card_id) ||
+          currentAcCards.find(
             (c) =>
               String(c.card_no || '').trim().toUpperCase() ===
               String(entry.card_no || '').trim().toUpperCase()
@@ -1910,7 +1958,18 @@ export default function App() {
       close_date: activeDetailCard.close_date || '',
       note: activeDetailCard.note || '',
     });
-  }, [activeDetailCard]);
+  }, [
+    activeDetailCard?.id,
+    activeDetailCard?.status,
+    activeDetailCard?.delay_start,
+    activeDetailCard?.delay_end,
+    activeDetailCard?.actual_start,
+    activeDetailCard?.close_date,
+    activeDetailCard?.delay_tag,
+    activeDetailCard?.delay_sub,
+    activeDetailCard?.note,
+    activeDetailCard?.updated_at,
+  ]);
 
   const { mainCards, childrenByParent } = useMemo(() => {
     const mains = cards.filter((c) => !c.parent_id).sort(sortCardsByOrder);
@@ -2538,41 +2597,53 @@ export default function App() {
       date: actionDate,
     });
 
-    const nextDelayStart =
-      nextStatus === 'Hold'
-        ? card.delay_start || card.hold_start || actionDate
-        : card.delay_start || null;
+    const wasHold = card.status === 'Hold';
+    const existingDelayStart = card.delay_start || card.hold_start || null;
 
-    const nextDelayEnd =
-      nextStatus === 'Hold'
-        ? null
-        : card.status === 'Hold' && nextDelayStart && !card.delay_end
-        ? actionDate
-        : card.delay_end || null;
+    let nextDelayStart = existingDelayStart;
+    let nextDelayEnd = card.delay_end || null;
+    let nextActualStart = card.actual_start || null;
+    let nextCloseDate = card.close_date || null;
+
+    if (nextStatus === 'Hold') {
+      nextDelayStart = actionDate;
+      nextDelayEnd = null;
+    } else if (nextStatus === '진행중') {
+      if (!nextActualStart) {
+        nextActualStart = actionDate;
+      }
+      if (wasHold) {
+        if (!nextDelayStart) nextDelayStart = actionDate;
+        nextDelayEnd = actionDate;
+      }
+    } else if (nextStatus === 'Closed') {
+      if (!nextActualStart) nextActualStart = actionDate;
+      nextCloseDate = actionDate;
+      if (wasHold && nextDelayStart && !nextDelayEnd) {
+        nextDelayEnd = actionDate;
+      }
+    }
 
     const reasonText = (reasonMeta.reason || '').trim();
     const reasonLine =
       nextStatus === 'Hold'
         ? `[Hold · ${reasonMeta.tag || '기타'}] ${reasonText || '사유 미기재'} (${actionDate})`
+        : wasHold && nextStatus === '진행중'
+        ? `[Hold 해제 → 진행중] 재개일 ${actionDate}`
         : '';
 
-    const candidateUpdates = {
+    const fullUpdates = {
       status: nextStatus,
       updated_at: new Date().toISOString(),
       status_history: nextHistory,
       delay_start: nextDelayStart,
       delay_end: nextDelayEnd,
-      ...(nextStatus === '진행중' ? { actual_start: card.actual_start || actionDate } : {}),
+      actual_start: nextActualStart,
+      close_date: nextCloseDate,
       ...(nextStatus === 'Hold'
         ? {
             delay_tag: reasonMeta.tag || card.delay_tag || '기타',
             delay_sub: reasonText || card.delay_sub || '해당없음',
-          }
-        : {}),
-      ...(nextStatus === 'Closed'
-        ? {
-            actual_start: card.actual_start || actionDate,
-            close_date: actionDate,
           }
         : {}),
       ...(reasonLine
@@ -2582,48 +2653,26 @@ export default function App() {
         : {}),
     };
 
-    const safeUpdates = {};
-    for (const [key, val] of Object.entries(candidateUpdates)) {
-      if (
-        key === 'status' ||
-        key === 'updated_at' ||
-        Object.prototype.hasOwnProperty.call(card, key)
-      ) {
-        safeUpdates[key] = val;
-      }
-    }
-
-    let { data: updatedRows, error } = await supabase
+    const { data: updatedRows, error } = await supabase
       .from('job_cards')
-      .update(safeUpdates)
+      .update(fullUpdates)
       .eq('id', card.id)
       .select();
 
     if (error) {
-      const minimalUpdates = {
-        status: nextStatus,
-        updated_at: new Date().toISOString(),
-      };
-      const fallbackRes = await supabase
-        .from('job_cards')
-        .update(minimalUpdates)
-        .eq('id', card.id)
-        .select();
-
-      updatedRows = fallbackRes.data;
-      error = fallbackRes.error;
-    }
-
-    if (error) {
-      setErrorMsg(`상태 변경 실패: ${error.message}`);
+      setErrorMsg(
+        `상태/날짜 DB 저장 오류 (${error.message}) — job_cards 테이블의 delay_start, delay_end, actual_start, close_date, status_history 컬럼을 확인해 주세요.`
+      );
       return;
     }
 
-    const savedRow = updatedRows?.[0] || { ...card, ...safeUpdates, status: nextStatus };
-
-    setCards((prev) =>
-      prev.map((c) => (c.id === card.id ? { ...c, ...savedRow, status: nextStatus } : c))
-    );
+    const savedRow = {
+      ...card,
+      ...fullUpdates,
+      ...(updatedRows?.[0] || {}),
+      status: nextStatus,
+    };
+    setCards((prev) => prev.map((c) => (c.id === card.id ? savedRow : c)));
 
     await writeLog({
       cardId: card.id,
@@ -2635,11 +2684,16 @@ export default function App() {
       actor: card.assignee || '현장작업자',
     });
 
+    const dateInfoText =
+      nextStatus === 'Hold'
+        ? ` · Hold 시작일 ${actionDate}`
+        : wasHold && nextStatus === '진행중'
+        ? ` · Hold 종료일/재개일 ${actionDate}`
+        : ` · 적용일 ${actionDate}`;
+
     setNoticeMsg(
-      `[${card.card_no}] '${nextStatus}' 변경 완료${
-        nextStatus === 'Closed'
-          ? ' · 간트바 구간 색 분절 및 지연 원인 리포트가 반영되었습니다.'
-          : ''
+      `[${card.card_no}] '${nextStatus}' 변경 완료${dateInfoText}${
+        nextStatus === 'Closed' ? ' · 간트바 구간 색 분절 및 지연 원인 리포트가 반영되었습니다.' : ''
       }`
     );
   };
@@ -3061,7 +3115,7 @@ export default function App() {
             <div className="font-bold text-amber-900">완료 후 지연 원인 리포트</div>
             {delays.length === 0 ? (
               <p className="mt-1 text-[11px] text-amber-800">
-                기록된 Hold / QA대기 지연 사유가 없습니다.
+                기록된 Hold 지연 사유가 없습니다.
               </p>
             ) : (
               <ul className="mt-1.5 space-y-1">
@@ -3124,7 +3178,7 @@ export default function App() {
                 </button>
               </div>
               <AssigneeSelect
-                key={targetCard.id}
+                resetKey={`detail-${targetCard.id}`}
                 value={editForm.assignee}
                 onChange={(val) => setEditForm((p) => ({ ...p, assignee: val }))}
                 options={assigneeOptions}
@@ -3473,6 +3527,7 @@ export default function App() {
             <div>
               <label className="mb-1 block font-semibold text-slate-700">담당자</label>
               <AssigneeSelect
+                resetKey={`cdf-${activeAircraft}`}
                 value={cdfAssigneeInput}
                 onChange={setCdfAssigneeInput}
                 options={assigneeOptions}
@@ -4028,7 +4083,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="relative flex flex-wrap items-center gap-2">
+            <div data-dropdown-root="true" className="relative flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => {
@@ -4077,10 +4132,7 @@ export default function App() {
               </button>
 
               {showToolsMenu && (
-                <div
-                  onMouseLeave={() => setShowToolsMenu(false)}
-                  className="absolute right-0 top-11 z-30 w-52 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-xl"
-                >
+                <div className="absolute right-0 top-11 z-30 w-52 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-xl">
                   <button
                     type="button"
                     onClick={() => {
@@ -4201,6 +4253,7 @@ export default function App() {
                   className="rounded-lg border border-slate-300 bg-white px-3 py-2"
                 />
                 <AssigneeSelect
+                  resetKey={`newcard-${activeAircraft}`}
                   value={newCardForm.assignee}
                   onChange={(val) => setNewCardForm((p) => ({ ...p, assignee: val }))}
                   options={assigneeOptions}
@@ -4366,7 +4419,7 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="relative flex items-center gap-1.5">
+                    <div data-dropdown-root="true" className="relative flex items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => handleToggleDetailDrawer(main.id)}
@@ -4402,10 +4455,7 @@ export default function App() {
                       </button>
 
                       {openMainMenuCardId === main.id && (
-                        <div
-                          onMouseLeave={() => setOpenMainMenuCardId(null)}
-                          className="absolute right-0 top-8 z-20 w-44 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-lg"
-                        >
+                        <div className="absolute right-0 top-8 z-20 w-44 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-lg">
                           <button
                             type="button"
                             onClick={() => {
@@ -4529,6 +4579,7 @@ export default function App() {
                           className="rounded border border-slate-300 bg-white px-2 py-1.5"
                         />
                         <AssigneeSelect
+                          resetKey={`child-${main.id}`}
                           value={inlineChildForm.assignee}
                           onChange={(val) => setInlineChildForm((p) => ({ ...p, assignee: val }))}
                           options={assigneeOptions}
@@ -4691,7 +4742,10 @@ export default function App() {
                                 </div>
                               </div>
 
-                              <div className="relative flex items-center gap-1.5">
+                              <div
+                                data-dropdown-root="true"
+                                className="relative flex items-center gap-1.5"
+                              >
                                 <button
                                   type="button"
                                   onClick={() => handleToggleDetailDrawer(child.id)}
@@ -4731,10 +4785,7 @@ export default function App() {
                                 </button>
 
                                 {openSubMenuCardId === child.id && (
-                                  <div
-                                    onMouseLeave={() => setOpenSubMenuCardId(null)}
-                                    className="absolute right-0 top-8 z-20 w-44 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-lg"
-                                  >
+                                  <div className="absolute right-0 top-8 z-20 w-44 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-lg">
                                     {childIsCdf && (
                                       <button
                                         type="button"
@@ -4860,6 +4911,7 @@ export default function App() {
                                     className="rounded border border-slate-300 bg-white px-2 py-1.5"
                                   />
                                   <AssigneeSelect
+                                    resetKey={`rcard-${child.id}`}
                                     value={inlineChildForm.assignee}
                                     onChange={(val) =>
                                       setInlineChildForm((p) => ({ ...p, assignee: val }))

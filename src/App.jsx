@@ -2538,6 +2538,113 @@ export default function App() {
 
   const applyStatusUpdate = async (card, nextStatus, reasonMeta = {}) => {
     setErrorMsg('');
+    setNoticeMsg('');
+
+    const actionDate = reasonMeta.date || todayStr();
+    const nextHistory = addStatusHistory(card, nextStatus, {
+      ...reasonMeta,
+      date: actionDate,
+    });
+
+    const nextDelayStart =
+      nextStatus === 'Hold'
+        ? card.delay_start || card.hold_start || actionDate
+        : card.delay_start || null;
+
+    const nextDelayEnd =
+      nextStatus === 'Hold'
+        ? null
+        : card.status === 'Hold' && nextDelayStart && !card.delay_end
+        ? actionDate
+        : card.delay_end || null;
+
+    const reasonText = (reasonMeta.reason || '').trim();
+    const reasonLine =
+      nextStatus === 'Hold'
+        ? `[Hold · ${reasonMeta.tag || '기타'}] ${reasonText || '사유 미기재'} (${actionDate})`
+        : '';
+
+    const candidateUpdates = {
+      status: nextStatus,
+      updated_at: new Date().toISOString(),
+      status_history: nextHistory,
+      delay_start: nextDelayStart,
+      delay_end: nextDelayEnd,
+      ...(nextStatus === '진행중' ? { actual_start: card.actual_start || actionDate } : {}),
+      ...(nextStatus === 'Hold'
+        ? {
+            delay_tag: reasonMeta.tag || card.delay_tag || '기타',
+            delay_sub: reasonText || card.delay_sub || '해당없음',
+          }
+        : {}),
+      ...(nextStatus === 'Closed'
+        ? {
+            actual_start: card.actual_start || actionDate,
+            close_date: actionDate,
+          }
+        : {}),
+      ...(reasonLine
+        ? {
+            note: card.note ? `${card.note}\n${reasonLine}` : reasonLine,
+          }
+        : {}),
+    };
+
+    const safeUpdates = {};
+    for (const [key, val] of Object.entries(candidateUpdates)) {
+      if (
+        key === 'status' ||
+        key === 'updated_at' ||
+        Object.prototype.hasOwnProperty.call(card, key)
+      ) {
+        safeUpdates[key] = val;
+      }
+    }
+
+    let { data: updatedRows, error } = await supabase
+      .from('job_cards')
+      .update(safeUpdates)
+      .eq('id', card.id)
+      .select();
+
+    if (error) {
+      const minimalUpdates = {
+        status: nextStatus,
+        updated_at: new Date().toISOString(),
+      };
+      const fallbackRes = await supabase
+        .from('job_cards')
+        .update(minimalUpdates)
+        .eq('id', card.id)
+        .select();
+
+      updatedRows = fallbackRes.data;
+      error = fallbackRes.error;
+    }
+
+    if (error) {
+      setErrorMsg(`상태 변경 실패: ${error.message}`);
+      return;
+    }
+
+    const savedRow = updatedRows?.[0] || { ...card, ...safeUpdates, status: nextStatus };
+
+    setCards((prev) =>
+      prev.map((c) => (c.id === card.id ? { ...c, ...savedRow, status: nextStatus } : c))
+    );
+
+    await writeLog({
+      cardId: card.id,
+      cardNo: card.card_no,
+      actionType: nextStatus === 'Hold' ? 'HOLD' : 'STATUS',
+      detail: `상태: ${card.status} → ${nextStatus}${
+        reasonText ? ` (${reasonText})` : ''
+      } (${actionDate})`,
+      actor: card.assignee || '현장작업자',
+    });
+
+    setNoticeMsg(`[${card.card_no}] 상태가 '${nextStatus}'(으)로 변경되었습니다.`);
+  };
     const actionDate = reasonMeta.date || todayStr();
     const nextHistory = addStatusHistory(card, nextStatus, {
       ...reasonMeta,

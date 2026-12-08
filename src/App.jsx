@@ -1228,6 +1228,88 @@ export default function App() {
     [activeAircraft]
   );
 
+  // 메인 카드의 전체 공정(본인 + 하위 카드) 완료 여부에 따라 메인 카드 상태를 자동 동기화하는 헬퍼
+  const syncParentMainCardAutoStatus = async (
+    parentId,
+    nextChecklistsMap,
+    nextCardsList,
+    nowIso
+  ) => {
+    const parentCard = nextCardsList.find((c) => c.id === parentId);
+    if (!parentCard) return '';
+
+    const kids = nextCardsList.filter((c) => c.parent_id === parentId);
+    const groupCards = [parentCard, ...kids];
+    const allGroupItems = groupCards.flatMap((c) => nextChecklistsMap[c.id] || []);
+    const allItemsDone =
+      allGroupItems.length > 0 && allGroupItems.every((it) => Boolean(it.is_done));
+    const allKidsFinished =
+      kids.length === 0 ||
+      kids.every((k) => k.status === 'Card close 대기' || k.status === 'Closed');
+
+    const isGroupWorkCompleted =
+      allGroupItems.length > 0 ? allItemsDone : kids.length > 0 && allKidsFinished;
+
+    const today = todayStr();
+
+    if (
+      isGroupWorkCompleted &&
+      (parentCard.status === '대기' || parentCard.status === '진행중')
+    ) {
+      const nextHistory = addStatusHistory(parentCard, 'Card close 대기', {
+        date: today,
+        reason: '하위 포함 전체 작업 완료 → Card close 대기 자동 전환',
+      });
+      const payload = {
+        status: 'Card close 대기',
+        actual_start: parentCard.actual_start || today,
+        status_history: nextHistory,
+        updated_at: nowIso,
+      };
+      const { error } = await supabase
+        .from('job_cards')
+        .update(payload)
+        .eq('id', parentCard.id);
+
+      if (!error) {
+        setCards((prev) =>
+          prev.map((c) => (c.id === parentCard.id ? { ...c, ...payload } : c))
+        );
+        await writeLog({
+          cardId: parentCard.id,
+          cardNo: parentCard.card_no,
+          actionType: 'STATUS',
+          detail: `전체 공정 100% 완료 → 메인 카드 'Card close 대기' 자동 전환`,
+          actor: parentCard.assignee || '현장작업자',
+        });
+        return ` · 상위 메인 카드 [${parentCard.card_no}]도 'Card close 대기'로 자동 전환되었습니다!`;
+      }
+    } else if (!isGroupWorkCompleted && parentCard.status === 'Card close 대기') {
+      const nextHistory = addStatusHistory(parentCard, '진행중', {
+        date: today,
+        reason: '하위 또는 세부 체크리스트 미완료 항목 발생',
+      });
+      const payload = {
+        status: '진행중',
+        status_history: nextHistory,
+        updated_at: nowIso,
+      };
+      const { error } = await supabase
+        .from('job_cards')
+        .update(payload)
+        .eq('id', parentCard.id);
+
+      if (!error) {
+        setCards((prev) =>
+          prev.map((c) => (c.id === parentCard.id ? { ...c, ...payload } : c))
+        );
+        return ` · 상위 메인 카드 [${parentCard.card_no}]가 '진행중'으로 되돌아갔습니다.`;
+      }
+    }
+
+    return '';
+  };
+
   const handleCopySelectedCardsToAircraft = async (e) => {
     e.preventDefault();
     if (copyingToAircraft || selectedCardIds.length === 0 || !targetCopyAircraft) return;
@@ -2742,7 +2824,18 @@ export default function App() {
       ...(updatedRows?.[0] || {}),
       status: nextStatus,
     };
-    setCards((prev) => prev.map((c) => (c.id === card.id ? savedRow : c)));
+    const updatedList = cards.map((c) => (c.id === card.id ? savedRow : c));
+    setCards(updatedList);
+
+    let parentSyncNotice = '';
+    if (card.parent_id) {
+      parentSyncNotice = await syncParentMainCardAutoStatus(
+        card.parent_id,
+        checklists,
+        updatedList,
+        new Date().toISOString()
+      );
+    }
 
     await writeLog({
       cardId: card.id,
@@ -2766,7 +2859,7 @@ export default function App() {
     setNoticeMsg(
       `[${card.card_no}] '${nextStatus}' 변경 완료${dateInfoText}${
         nextStatus === 'Closed' ? ' · 간트바 구간 색 분절 및 지연 원인 리포트가 반영되었습니다.' : ''
-      }`
+      }${parentSyncNotice}`
     );
   };
 
@@ -3023,69 +3116,93 @@ export default function App() {
 
     const currentItems = checklists[card.id] || [];
     const nextItems = currentItems.map((i) => (i.id === item.id ? { ...i, ...itemUpdates } : i));
-    setChecklists((prev) => ({
-      ...prev,
+    const nextChecklistsMap = {
+      ...checklists,
       [card.id]: nextItems,
-    }));
+    };
+    setChecklists(nextChecklistsMap);
 
     const nextDoneCount = nextItems.filter((i) => i.is_done).length;
     const allItemsDone = nextItems.length > 0 && nextDoneCount === nextItems.length;
     const pct = calcProgressPct(nextDoneCount, nextItems.length, card.status);
 
     let autoStatusNotice = '';
+    let nextCardsList = [...cards];
 
-    if (allItemsDone && (card.status === '대기' || card.status === '진행중')) {
-      const today = todayStr();
-      const nextHistory = addStatusHistory(card, 'Card close 대기', {
-        date: today,
-        reason: '세부 체크리스트 100% 완료 자동 전환',
-      });
-      const statusPayload = {
-        status: 'Card close 대기',
-        actual_start: card.actual_start || today,
-        status_history: nextHistory,
-        updated_at: nowIso,
-      };
-      const { error: stErr } = await supabase
-        .from('job_cards')
-        .update(statusPayload)
-        .eq('id', card.id);
-
-      if (!stErr) {
-        setCards((prev) =>
-          prev.map((c) => (c.id === card.id ? { ...c, ...statusPayload } : c))
-        );
-        await writeLog({
-          cardId: card.id,
-          cardNo: card.card_no,
-          actionType: 'STATUS',
-          detail: `세부 체크리스트 100% 완료 → 'Card close 대기' 자동 전환`,
-          actor: card.assignee || '현장작업자',
+    // 1) 체크를 누른 카드 본인(메인 또는 하위 카드)의 체크리스트 기준 자동 전환
+    if (!card.parent_id) {
+      // 메인 카드인 경우: 본인 + 하위 카드 전체 체크리스트 기준으로 판단
+      autoStatusNotice += await syncParentMainCardAutoStatus(
+        card.id,
+        nextChecklistsMap,
+        nextCardsList,
+        nowIso
+      );
+    } else {
+      // 하위 카드인 경우: 먼저 하위 카드 본인 상태 전환
+      if (allItemsDone && (card.status === '대기' || card.status === '진행중')) {
+        const today = todayStr();
+        const nextHistory = addStatusHistory(card, 'Card close 대기', {
+          date: today,
+          reason: '세부 체크리스트 100% 완료 자동 전환',
         });
-        autoStatusNotice = ` · 전체 체크 완료 → 'Card close 대기'로 자동 전환되었습니다!`;
-      }
-    } else if (!allItemsDone && card.status === 'Card close 대기') {
-      const today = todayStr();
-      const nextHistory = addStatusHistory(card, '진행중', {
-        date: today,
-        reason: '세부 체크리스트 미완료 항목 발생',
-      });
-      const statusPayload = {
-        status: '진행중',
-        status_history: nextHistory,
-        updated_at: nowIso,
-      };
-      const { error: stErr } = await supabase
-        .from('job_cards')
-        .update(statusPayload)
-        .eq('id', card.id);
+        const statusPayload = {
+          status: 'Card close 대기',
+          actual_start: card.actual_start || today,
+          status_history: nextHistory,
+          updated_at: nowIso,
+        };
+        const { error: stErr } = await supabase
+          .from('job_cards')
+          .update(statusPayload)
+          .eq('id', card.id);
 
-      if (!stErr) {
-        setCards((prev) =>
-          prev.map((c) => (c.id === card.id ? { ...c, ...statusPayload } : c))
-        );
-        autoStatusNotice = ` · 미완료 항목 발생으로 '진행중'으로 되돌아갔습니다.`;
+        if (!stErr) {
+          nextCardsList = nextCardsList.map((c) =>
+            c.id === card.id ? { ...c, ...statusPayload } : c
+          );
+          setCards(nextCardsList);
+          await writeLog({
+            cardId: card.id,
+            cardNo: card.card_no,
+            actionType: 'STATUS',
+            detail: `세부 체크리스트 100% 완료 → 'Card close 대기' 자동 전환`,
+            actor: card.assignee || '현장작업자',
+          });
+          autoStatusNotice += ` · '${card.card_no}' → 'Card close 대기' 자동 전환`;
+        }
+      } else if (!allItemsDone && card.status === 'Card close 대기') {
+        const today = todayStr();
+        const nextHistory = addStatusHistory(card, '진행중', {
+          date: today,
+          reason: '세부 체크리스트 미완료 항목 발생',
+        });
+        const statusPayload = {
+          status: '진행중',
+          status_history: nextHistory,
+          updated_at: nowIso,
+        };
+        const { error: stErr } = await supabase
+          .from('job_cards')
+          .update(statusPayload)
+          .eq('id', card.id);
+
+        if (!stErr) {
+          nextCardsList = nextCardsList.map((c) =>
+            c.id === card.id ? { ...c, ...statusPayload } : c
+          );
+          setCards(nextCardsList);
+          autoStatusNotice += ` · '${card.card_no}' → '진행중' 복귀`;
+        }
       }
+
+      // 2) 하위 카드 변경 후 상위 메인 카드도 전체 100% 완료되었는지 자동 동기화
+      autoStatusNotice += await syncParentMainCardAutoStatus(
+        card.parent_id,
+        nextChecklistsMap,
+        nextCardsList,
+        nowIso
+      );
     }
 
     await writeLog({

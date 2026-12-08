@@ -919,6 +919,7 @@ export default function App() {
   });
   const [newAircraftName, setNewAircraftName] = useState('');
 
+  const [showAircraftMenu, setShowAircraftMenu] = useState(false);
   const [showRenameAircraftBox, setShowRenameAircraftBox] = useState(false);
   const [renameAircraftInput, setRenameAircraftInput] = useState('');
   const [renamingAircraft, setRenamingAircraft] = useState(false);
@@ -1020,11 +1021,16 @@ export default function App() {
   // 드롭다운 메뉴 바깥 클릭 시 닫기
   useEffect(() => {
     const hasOpenMenu =
-      showToolsMenu || openMainMenuCardId !== null || openSubMenuCardId !== null;
+      showAircraftMenu ||
+      showToolsMenu ||
+      openMainMenuCardId !== null ||
+      openSubMenuCardId !== null;
     if (!hasOpenMenu) return undefined;
 
     const handleDocClick = (e) => {
       if (e.target.closest('[data-dropdown-root="true"]')) return;
+      setShowAircraftMenu(false);
+      setShowRenameAircraftBox(false);
       setShowToolsMenu(false);
       setOpenMainMenuCardId(null);
       setOpenSubMenuCardId(null);
@@ -1032,7 +1038,7 @@ export default function App() {
 
     document.addEventListener('mousedown', handleDocClick);
     return () => document.removeEventListener('mousedown', handleDocClick);
-  }, [showToolsMenu, openMainMenuCardId, openSubMenuCardId]);
+  }, [showAircraftMenu, showToolsMenu, openMainMenuCardId, openSubMenuCardId]);
 
   const assigneeOptions = useMemo(
     () => [...savedAssignees].sort((a, b) => a.localeCompare(b, 'ko')),
@@ -1145,7 +1151,7 @@ export default function App() {
     if (selectedCardIds.length === 0) return;
     const otherAircrafts = aircraftList.filter((ac) => ac !== activeAircraft);
     if (otherAircrafts.length === 0) {
-      setErrorMsg('넘길 대상 호기가 없습니다. 상단에서 먼저 호기를 추가해 주세요.');
+      setErrorMsg('넘길 대상 호기가 없습니다. 상단 호기 관리에서 먼저 호기를 추가해 주세요.');
       return;
     }
     setTargetCopyAircraft(otherAircrafts[0]);
@@ -1242,7 +1248,6 @@ export default function App() {
         }
       }
 
-      // 부모가 먼저 생성되도록 다중 패스로 하위/손자 카드 삽입
       let remaining = [...pendingChildren];
       let guard = 0;
       while (remaining.length > 0 && guard < 10) {
@@ -1782,6 +1787,7 @@ export default function App() {
     saveJson(STORAGE_AIRCRAFT_KEY, next);
     setActiveAircraft(name);
     setNewAircraftName('');
+    setShowAircraftMenu(false);
     setNoticeMsg(`'${name}' 작업창이 추가되었습니다.`);
   };
 
@@ -1848,6 +1854,7 @@ export default function App() {
       setActiveAircraft(nextName);
       setRenameAircraftInput('');
       setShowRenameAircraftBox(false);
+      setShowAircraftMenu(false);
       setNoticeMsg(`'${prevName}' 호기창 이름이 '${nextName}'(으)로 변경되었습니다.`);
     } catch (err) {
       console.error('호기 이름 변경 오류:', err);
@@ -1908,6 +1915,8 @@ export default function App() {
       if (activeAircraft === target) {
         setActiveAircraft(finalList[0]);
       }
+      setShowAircraftMenu(false);
+      setShowRenameAircraftBox(false);
       setNoticeMsg(`'${target}' 작업창이 삭제되었습니다.`);
     } catch (err) {
       console.error('작업창 삭제 오류:', err);
@@ -1923,6 +1932,7 @@ export default function App() {
     setSearchQuery('');
     setSelectedCardIds([]);
     setShowCopyAircraftModal(false);
+    setShowAircraftMenu(false);
     setShowRenameAircraftBox(false);
     setOpenDetailCardId(null);
     setShowNewCardForm(false);
@@ -3992,70 +4002,102 @@ export default function App() {
               );
             })}
 
-            <button
-              type="button"
-              onClick={() => {
-                setErrorMsg('');
-                setRenameAircraftInput(activeAircraft);
-                setShowRenameAircraftBox((prev) => !prev);
-              }}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold text-slate-700 hover:bg-slate-100"
-            >
-              이름 변경
-            </button>
-
-            {showRenameAircraftBox && (
-              <form onSubmit={handleRenameAircraft} className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  value={renameAircraftInput}
-                  onChange={(e) => setRenameAircraftInput(e.target.value)}
-                  placeholder="새 호기 이름"
-                  className="w-28 rounded-lg border border-blue-300 bg-blue-50/40 px-2.5 py-1.5 text-sm font-semibold"
-                />
-                <button
-                  type="submit"
-                  disabled={renamingAircraft}
-                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-                >
-                  {renamingAircraft ? '변경 중...' : '저장'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowRenameAircraftBox(false)}
-                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-600 hover:bg-slate-100"
-                >
-                  취소
-                </button>
-              </form>
-            )}
-
-            <form onSubmit={handleAddAircraft} className="flex items-center gap-1.5 pl-1">
-              <input
-                type="text"
-                value={newAircraftName}
-                onChange={(e) => setNewAircraftName(e.target.value)}
-                placeholder="예: 3호기"
-                className="w-24 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
-              />
-              <button
-                type="submit"
-                className="rounded-lg bg-slate-800 px-3 py-1.5 text-sm font-semibold text-white hover:bg-slate-900"
-              >
-                + 호기 추가
-              </button>
-            </form>
-
-            {canDeleteActiveAircraft && (
+            <div data-dropdown-root="true" className="relative">
               <button
                 type="button"
-                disabled={deletingAircraft}
-                onClick={() => handleDeleteAircraft(activeAircraft)}
-                className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                onClick={() => {
+                  setErrorMsg('');
+                  setShowAircraftMenu((prev) => {
+                    const next = !prev;
+                    if (!next) setShowRenameAircraftBox(false);
+                    return next;
+                  });
+                }}
+                className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-100"
               >
-                {deletingAircraft ? '삭제 중...' : `${activeAircraft} 삭제`}
+                호기 관리 ▾
               </button>
-            )}
+
+              {showAircraftMenu && (
+                <div className="absolute right-0 top-11 z-30 w-72 space-y-2 rounded-xl border border-slate-200 bg-white p-2.5 text-xs shadow-xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorMsg('');
+                      setRenameAircraftInput(activeAircraft);
+                      setShowRenameAircraftBox((prev) => !prev);
+                    }}
+                    className="w-full rounded-lg px-2.5 py-2 text-left font-semibold text-slate-800 hover:bg-slate-100"
+                  >
+                    이름 변경 ({activeAircraft})
+                  </button>
+
+                  {showRenameAircraftBox && (
+                    <form
+                      onSubmit={handleRenameAircraft}
+                      className="space-y-1.5 rounded-lg border border-blue-200 bg-blue-50/50 p-2"
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        value={renameAircraftInput}
+                        onChange={(e) => setRenameAircraftInput(e.target.value)}
+                        placeholder="새 호기 이름"
+                        className="w-full rounded border border-blue-300 bg-white px-2.5 py-1.5 text-xs font-semibold"
+                      />
+                      <div className="flex justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowRenameAircraftBox(false)}
+                          className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
+                        >
+                          취소
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={renamingAircraft}
+                          className="rounded bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                        >
+                          {renamingAircraft ? '변경 중...' : '저장'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  <form
+                    onSubmit={handleAddAircraft}
+                    className="flex items-center gap-1.5 border-t border-slate-100 pt-2"
+                  >
+                    <input
+                      type="text"
+                      value={newAircraftName}
+                      onChange={(e) => setNewAircraftName(e.target.value)}
+                      placeholder="새 호기 (예: 3호기)"
+                      className="min-w-0 flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                    />
+                    <button
+                      type="submit"
+                      className="shrink-0 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-900"
+                    >
+                      + 호기 추가
+                    </button>
+                  </form>
+
+                  {canDeleteActiveAircraft && (
+                    <div className="border-t border-slate-100 pt-1.5">
+                      <button
+                        type="button"
+                        disabled={deletingAircraft}
+                        onClick={() => handleDeleteAircraft(activeAircraft)}
+                        className="w-full rounded-lg border border-red-200 bg-red-50 px-2.5 py-2 text-left font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                      >
+                        {deletingAircraft ? '삭제 중...' : `${activeAircraft} 삭제`}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </header>

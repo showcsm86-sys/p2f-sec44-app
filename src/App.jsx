@@ -557,7 +557,6 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists }) {
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   }, []);
 
-  // 간트차트도 기본 접힘 상태 유지
   const isExpanded = useCallback((id) => !!expandedIds[id], [expandedIds]);
 
   const selectableMainCards = useMemo(
@@ -882,7 +881,6 @@ export default function App() {
   });
   const [newAircraftName, setNewAircraftName] = useState('');
 
-  // 호기 이름 변경 상태
   const [showRenameAircraftBox, setShowRenameAircraftBox] = useState(false);
   const [renameAircraftInput, setRenameAircraftInput] = useState('');
   const [renamingAircraft, setRenamingAircraft] = useState(false);
@@ -891,12 +889,10 @@ export default function App() {
   const [checklists, setChecklists] = useState({});
   const [selectedCardIds, setSelectedCardIds] = useState([]);
 
-  // 선택한 카드를 다른 호기로 넘기기 모달 상태
   const [showCopyAircraftModal, setShowCopyAircraftModal] = useState(false);
   const [targetCopyAircraft, setTargetCopyAircraft] = useState('');
   const [copyingToAircraft, setCopyingToAircraft] = useState(false);
 
-  // 상단 [보기/도구] 및 카드별 [+ 추가 / 순서 / ⋯] 메뉴 상태
   const [showToolsMenu, setShowToolsMenu] = useState(false);
   const [openMainMenuCardId, setOpenMainMenuCardId] = useState(null);
   const [openSubMenuCardId, setOpenSubMenuCardId] = useState(null);
@@ -905,7 +901,6 @@ export default function App() {
   const [newCardForm, setNewCardForm] = useState(EMPTY_NEW_CARD);
   const [creatingCard, setCreatingCard] = useState(false);
 
-  // CDF 생성 모달 상태
   const [showCdfModal, setShowCdfModal] = useState(false);
   const [cdfParentId, setCdfParentId] = useState('');
   const [cdfNoInput, setCdfNoInput] = useState('');
@@ -913,7 +908,6 @@ export default function App() {
   const [cdfAssigneeInput, setCdfAssigneeInput] = useState('');
   const [creatingCdf, setCreatingCdf] = useState(false);
 
-  // Op. 970 / 미종결 CDF·R카드 확인 모달 상태
   const [closeGuardModal, setCloseGuardModal] = useState({
     open: false,
     card: null,
@@ -922,7 +916,6 @@ export default function App() {
     cdfNumbers: [],
   });
 
-  // 기본 접힘 상태 유지 ({} 일 때 모든 카드 접힘)
   const [expandedParentIds, setExpandedParentIds] = useState({});
   const [expandedChildIds, setExpandedChildIds] = useState({});
 
@@ -1065,7 +1058,6 @@ export default function App() {
     }
   };
 
-  // 기본 접힘 상태 유지
   const toggleExpandParent = useCallback((id) => {
     setExpandedParentIds((prev) => ({ ...prev, [id]: !prev[id] }));
   }, []);
@@ -1782,7 +1774,7 @@ export default function App() {
           .update({ aircraft_no: nextName })
           .eq('aircraft_no', prevName);
       } catch {
-        // 로그 업데이트 실패 시 무시
+        // 무시
       }
 
       const updatedList = aircraftList.map((ac) => (ac === prevName ? nextName : ac));
@@ -2643,89 +2635,6 @@ export default function App() {
       actor: card.assignee || '현장작업자',
     });
 
-    setNoticeMsg(`[${card.card_no}] 상태가 '${nextStatus}'(으)로 변경되었습니다.`);
-  };
-    const actionDate = reasonMeta.date || todayStr();
-    const nextHistory = addStatusHistory(card, nextStatus, {
-      ...reasonMeta,
-      date: actionDate,
-    });
-
-    const nextDelayStart =
-      nextStatus === 'Hold'
-        ? card.delay_start || card.hold_start || actionDate
-        : card.delay_start || null;
-
-    const nextDelayEnd =
-      nextStatus === 'Hold'
-        ? null
-        : card.status === 'Hold' && nextDelayStart && !card.delay_end
-        ? actionDate
-        : card.delay_end || null;
-
-    const reasonText = (reasonMeta.reason || '').trim();
-    const reasonLine =
-      nextStatus === 'Hold'
-        ? `[Hold · ${reasonMeta.tag || '기타'}] ${reasonText || '사유 미기재'} (${actionDate})`
-        : '';
-
-    const updates = {
-      status: nextStatus,
-      updated_at: new Date().toISOString(),
-      status_history: nextHistory,
-      delay_start: nextDelayStart,
-      delay_end: nextDelayEnd,
-      ...(nextStatus === '진행중' ? { actual_start: card.actual_start || actionDate } : {}),
-      ...(nextStatus === 'Hold'
-        ? {
-            delay_tag: reasonMeta.tag || card.delay_tag || '기타',
-            delay_sub: reasonText || card.delay_sub || '해당없음',
-          }
-        : {}),
-      ...(nextStatus === 'Closed'
-        ? {
-            actual_start: card.actual_start || actionDate,
-            close_date: actionDate,
-          }
-        : {}),
-      ...(reasonLine
-        ? {
-            note: card.note ? `${card.note}\n${reasonLine}` : reasonLine,
-          }
-        : {}),
-    };
-
-    const { error } = await supabase
-      .from('job_cards')
-      .update(updates)
-      .eq('id', card.id)
-      .eq('aircraft_no', activeAircraft);
-
-    if (error) {
-      const { status_history: _ignoredHistory, ...fallbackUpdates } = updates;
-      const { error: fallbackErr } = await supabase
-        .from('job_cards')
-        .update(fallbackUpdates)
-        .eq('id', card.id)
-        .eq('aircraft_no', activeAircraft);
-      if (fallbackErr) {
-        setErrorMsg(fallbackErr.message);
-        return;
-      }
-    }
-
-    setCards((prev) => prev.map((c) => (c.id === card.id ? { ...c, ...updates } : c)));
-
-    await writeLog({
-      cardId: card.id,
-      cardNo: card.card_no,
-      actionType: nextStatus === 'Hold' ? 'HOLD' : 'STATUS',
-      detail: `상태: ${card.status} → ${nextStatus}${
-        reasonText ? ` (${reasonText})` : ''
-      } (${actionDate})`,
-      actor: card.assignee || '현장작업자',
-    });
-
     setNoticeMsg(
       `[${card.card_no}] '${nextStatus}' 변경 완료${
         nextStatus === 'Closed'
@@ -2736,7 +2645,6 @@ export default function App() {
   };
 
   const handleStatusChange = async (card, nextStatus) => {
-    // Hold 전환 시에만 사유 입력 모달 표시
     if (nextStatus === 'Hold') {
       setReasonModal({
         open: true,
@@ -3094,7 +3002,6 @@ export default function App() {
     );
   };
 
-  // 상세 버튼 클릭 시 세부 체크리스트는 제외하고 상세 정보만 단독 표시
   const renderInlineDetailPanel = (targetCard) => {
     const items = checklists[targetCard.id] || [];
     const doneCount = items.filter((i) => i.is_done).length;
@@ -3433,7 +3340,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
-      {/* 선택 카드 다른 호기로 넘기기 모달 */}
       {showCopyAircraftModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <form
@@ -3502,7 +3408,6 @@ export default function App() {
         </div>
       )}
 
-      {/* CDF 생성 모달 */}
       {showCdfModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <form
@@ -3596,7 +3501,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Op. 970 / 미종결 CDF·R카드 확인 모달 */}
       {closeGuardModal.open && closeGuardModal.card && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <div className="w-full max-w-md space-y-3 rounded-2xl border border-amber-300 bg-white p-5 text-xs shadow-2xl">
@@ -3665,7 +3569,6 @@ export default function App() {
         </div>
       )}
 
-      {/* 담당자 목록 관리 모달 */}
       {showAssigneeModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <div className="w-full max-w-md space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-2xl">
@@ -3729,7 +3632,6 @@ export default function App() {
         </div>
       )}
 
-      {/* 삭제된 항목 복구(Undo) 모달 */}
       {showTrashModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <div className="w-full max-w-2xl space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-2xl">
@@ -3790,7 +3692,6 @@ export default function App() {
         </div>
       )}
 
-      {/* 카드 & 공정 일괄등록 모달 */}
       {showQuickBulkModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <form
@@ -3816,7 +3717,7 @@ export default function App() {
                 <code>카드번호 | 구분(마스터/하위/별도) | 상위카드 | Zone | STA | BL | Opr | 내용</code>
               </p>
               <p className="text-[11px] text-indigo-700">
-                - <strong>Opr이 비어 있는 행</strong>의 내용은 해당 카드의{' '}
+                · <strong>Opr이 비어 있는 행</strong>의 내용은 해당 카드의{' '}
                 <strong>서브제목(작업 내용)</strong>으로 저장되며, <strong>Opr 번호가 있는 행</strong>은
                 체크리스트 항목으로 등록됩니다.
               </p>
@@ -3851,7 +3752,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Hold 전환 시 사유 입력 모달 */}
       {reasonModal.open && reasonModal.card && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <form
@@ -3928,7 +3828,6 @@ export default function App() {
         </div>
       )}
 
-      {/* 삭제 경고 및 2차 확인 모달 */}
       {deleteModal.open && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 p-4">
           <form

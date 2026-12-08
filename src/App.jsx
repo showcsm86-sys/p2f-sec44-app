@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import * as XLSX from 'xlsx';
 import { supabase } from './lib/supabase';
 
 const DEFAULT_AIRCRAFTS = ['1호기', '2호기'];
@@ -1168,6 +1169,210 @@ export default function App() {
     if (!win) {
       setErrorMsg('브라우저에서 팝업 차단이 되어 있을 수 있습니다. 팝업 허용 후 다시 눌러주세요.');
     }
+  };
+
+  const handleExportDailyReportExcel = () => {
+    const datePrefix = todayStr();
+    const fileName = `${datePrefix} 일일업무일지.xlsx`;
+
+    const cardById = new Map(cards.map((c) => [c.id, c]));
+    const workRows = [];
+    const holdCdfRows = [];
+
+    for (const c of cards) {
+      const items = checklists[c.id] || [];
+      const doneCount = items.filter((it) => it.is_done).length;
+      const pct = calcProgressPct(doneCount, items.length, c.status);
+      const parentCard = c.parent_id ? cardById.get(c.parent_id) : null;
+
+      if (items.length > 0) {
+        for (const it of items) {
+          const { oprNo, body } = parseChecklistTitle(it.title);
+          const worker = it.completed_by || c.assignee || '';
+          const isNdt = hasNdtKeyword(`${it.title} ${it.caution || ''} ${c.description}`);
+          const noteParts = [];
+          if (isNdt) noteParts.push('⚠️ NDT 대상');
+          if (it.caution) noteParts.push(`주의: ${it.caution}`);
+          if (c.note) noteParts.push(c.note.replace(/\n+/g, ' / '));
+
+          workRows.push({
+            작업일자: it.completed_at ? shortDate(it.completed_at) : datePrefix,
+            호기: activeAircraft,
+            카드번호: c.card_no,
+            구분: isCdfCard(c) ? 'CDF' : c.parent_id ? '하위' : '마스터',
+            공정: oprNo ? `Opr ${oprNo} ${body}` : it.title,
+            Zone: c.zone || '',
+            'STA / BL': [c.sta, c.bl].filter(Boolean).join(' / '),
+            상태: c.status,
+            '공정률(%)': pct,
+            담당자: worker,
+            '당일 실적 / 진행 내용': it.is_done ? `${it.title} 완료` : c.description,
+            '익일 계획 / 이슈':
+              c.status === 'Hold'
+                ? `Hold 해제 대기 (${c.delay_tag || '기타'})`
+                : c.status === 'Card close 대기'
+                ? 'Card close 서류 정리 및 종결 확인'
+                : '후속 공정 진행',
+            비고: noteParts.join(' | '),
+          });
+        }
+      } else {
+        const isNdt = hasNdtKeyword(c.description);
+        workRows.push({
+          작업일자: c.actual_start || datePrefix,
+          호기: activeAircraft,
+          카드번호: c.card_no,
+          구분: isCdfCard(c) ? 'CDF' : c.parent_id ? '하위' : '마스터',
+          공정: '-',
+          Zone: c.zone || '',
+          'STA / BL': [c.sta, c.bl].filter(Boolean).join(' / '),
+          상태: c.status,
+          '공정률(%)': pct,
+          담당자: c.assignee || '',
+          '당일 실적 / 진행 내용': c.description,
+          '익일 계획 / 이슈':
+            c.status === 'Hold'
+              ? `Hold 해제 대기 (${c.delay_tag || '기타'})`
+              : c.status === 'Card close 대기'
+              ? 'Card close 서류 정리 및 종결 확인'
+              : '착수/진행 확인',
+          비고: [isNdt ? '⚠️ NDT 대상' : '', c.note ? c.note.replace(/\n+/g, ' / ') : '']
+            .filter(Boolean)
+            .join(' | '),
+        });
+      }
+
+      const delays = getDelayReasons(c);
+      if (isCdfCard(c) || c.status === 'Hold' || delays.length > 0) {
+        const startVal = c.delay_start || c.hold_start || c.actual_start || datePrefix;
+        const endVal = c.status === 'Hold' ? '' : c.delay_end || c.close_date || '';
+        const elapsedDays = (() => {
+          const dayMs = 24 * 60 * 60 * 1000;
+          const sTs = new Date(`${startVal}T00:00:00`).getTime();
+          const eTs = new Date(`${endVal || datePrefix}T00:00:00`).getTime();
+          if (Number.isNaN(sTs) || Number.isNaN(eTs) || eTs < sTs) return '';
+          return Math.round((eTs - sTs) / dayMs) + 1;
+        })();
+
+        holdCdfRows.push({
+          구분: isCdfCard(c) ? 'CDF' : 'Hold',
+          'CDF / 이슈번호': isCdfCard(c) ? getCdfBadgeLabel(c) : c.card_no,
+          호기: activeAircraft,
+          '원본 카드번호': parentCard ? parentCard.card_no : c.card_no,
+          발생일: startVal,
+          '종결/해제일': endVal,
+          '경과일(일)': elapsedDays,
+          '원인 분류':
+            c.delay_tag && c.delay_tag !== '없음'
+              ? c.delay_tag
+              : isCdfCard(c)
+              ? '엔지니어링(NRC/EO)'
+              : '기타',
+          담당자: c.assignee || '',
+          '추적 상태': c.status === 'Closed' ? 'Closed' : c.status,
+          '조치 내역 / 비고':
+            delays.map((d) => `[${d.tag}] ${d.reason}`).join(' / ') ||
+            c.description ||
+            '',
+        });
+      }
+    }
+
+    const totalCards = cards.length;
+    const holdCount = cards.filter((c) => c.status === 'Hold').length;
+    const closeWaitCount = cards.filter((c) => c.status === 'Card close 대기').length;
+    const closedCount = cards.filter((c) => c.status === 'Closed').length;
+
+    const summaryRows = [
+      { 항목: '보고일자', 내용: datePrefix },
+      { 항목: '대상 호기', 내용: activeAircraft },
+      { 항목: '전체 작업카드 수', 내용: totalCards },
+      { 항목: 'Hold 건수', 내용: holdCount },
+      { 항목: 'Card close 대기', 내용: closeWaitCount },
+      { 항목: 'Closed 건수', 내용: closedCount },
+      { 항목: 'Hold / CDF 추적 건수', 내용: holdCdfRows.length },
+    ];
+
+    const wb = XLSX.utils.book_new();
+
+    const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
+    wsSummary['!cols'] = [{ wch: 22 }, { wch: 30 }];
+    XLSX.utils.book_append_sheet(wb, wsSummary, '일일업무보고_요약');
+
+    const wsWork = XLSX.utils.json_to_sheet(
+      workRows.length > 0
+        ? workRows
+        : [
+            {
+              작업일자: datePrefix,
+              호기: activeAircraft,
+              카드번호: '',
+              구분: '',
+              공정: '',
+              Zone: '',
+              'STA / BL': '',
+              상태: '',
+              '공정률(%)': 0,
+              담당자: '',
+              '당일 실적 / 진행 내용': '데이터 없음',
+              '익일 계획 / 이슈': '',
+              비고: '',
+            },
+          ]
+    );
+    wsWork['!cols'] = [
+      { wch: 12 },
+      { wch: 8 },
+      { wch: 24 },
+      { wch: 8 },
+      { wch: 24 },
+      { wch: 14 },
+      { wch: 15 },
+      { wch: 14 },
+      { wch: 10 },
+      { wch: 11 },
+      { wch: 32 },
+      { wch: 28 },
+      { wch: 24 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsWork, '일자별_작업현황');
+
+    const wsHold = XLSX.utils.json_to_sheet(
+      holdCdfRows.length > 0
+        ? holdCdfRows
+        : [
+            {
+              구분: '',
+              'CDF / 이슈번호': '',
+              호기: activeAircraft,
+              '원본 카드번호': '',
+              발생일: '',
+              '종결/해제일': '',
+              '경과일(일)': '',
+              '원인 분류': '',
+              담당자: '',
+              '추적 상태': '',
+              '조치 내역 / 비고': '미결 Hold / CDF 없음',
+            },
+          ]
+    );
+    wsHold['!cols'] = [
+      { wch: 8 },
+      { wch: 16 },
+      { wch: 8 },
+      { wch: 24 },
+      { wch: 12 },
+      { wch: 12 },
+      { wch: 10 },
+      { wch: 20 },
+      { wch: 12 },
+      { wch: 12 },
+      { wch: 34 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsHold, 'Hold_CDF_추적');
+
+    XLSX.writeFile(wb, fileName);
+    setNoticeMsg(`'${fileName}' 파일이 다운로드되었습니다.`);
   };
 
   const toggleExpandParent = useCallback((id) => {
@@ -4494,7 +4699,7 @@ export default function App() {
             <div>
               <div className="text-sm font-bold">{activeAircraft} 작업카드 관리</div>
               <div className="text-xs text-slate-500">
-                메인 액션으로 카드·CDF를 등록하고, 일괄등록·간트차트·구역·담당자·복구는{' '}
+                메인 액션으로 카드·CDF를 등록하고, 일일업무일지 엑셀·간트차트·일괄등록은{' '}
                 <strong>보기/도구</strong>에서 열 수 있습니다.
               </div>
             </div>
@@ -4549,6 +4754,16 @@ export default function App() {
 
               {showToolsMenu && (
                 <div className="absolute right-0 top-11 z-30 w-52 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowToolsMenu(false);
+                      handleExportDailyReportExcel();
+                    }}
+                    className="w-full rounded-lg px-3 py-2 text-left font-semibold text-emerald-700 hover:bg-emerald-50"
+                  >
+                    일일업무일지 엑셀
+                  </button>
                   <button
                     type="button"
                     onClick={() => {

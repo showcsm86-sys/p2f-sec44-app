@@ -3113,6 +3113,12 @@ export default function App() {
       if (wasHold && nextDelayStart && !nextDelayEnd) {
         nextDelayEnd = actionDate;
       }
+    } else if (nextStatus === '대기') {
+      nextActualStart = null;
+      if (wasHold) {
+        if (!nextDelayStart) nextDelayStart = actionDate;
+        nextDelayEnd = actionDate;
+      }
     }
 
     const reasonText = (reasonMeta.reason || '').trim();

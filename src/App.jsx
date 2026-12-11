@@ -5134,16 +5134,16 @@ export default function App() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <button
-                type="button"
-                onClick={toggleCompactView}
-                className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition ${
-                  isCompactView
-                    ? 'border-slate-800 bg-slate-800 text-white'
-                    : 'border-slate-300 bg-slate-50 text-slate-800 hover:bg-slate-100'
-                }`}
-              >
-                {isCompactView ? '한눈에 보기 ON' : '상세 카드 보기'}
-              </button>
+  type="button"
+  onClick={toggleCompactView}
+  className={`hidden items-center rounded-lg border px-3 py-1.5 text-xs font-bold transition md:inline-flex ${
+    isCompactView
+      ? 'border-slate-800 bg-slate-800 text-white'
+      : 'border-slate-300 bg-slate-50 text-slate-800 hover:bg-slate-100'
+  }`}
+>
+  {isCompactView ? '한눈에 보기 ON' : '상세 카드 보기'}
+</button>
 
               {hasAnyExpanded && (
                 <button

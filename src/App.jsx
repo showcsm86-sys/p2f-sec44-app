@@ -288,7 +288,7 @@ function splitBulkLine(line) {
 function normalizeCardSortKey(cardNo = '') {
   return String(cardNo || '')
     .trim()
-    .replace(/^777-53-40-?/i, '')
+    .replace(/^\d{3}-\d{2}-\d{2}-?/i, '')
     .trim();
 }
 

@@ -4028,16 +4028,6 @@ export default function App() {
     <div className="min-h-screen bg-slate-100 text-slate-900">
       {/* 모바일(md 미만) 기체 내부용 전체창 작업 모달 */}
       {mobileSheetCardId && (() => {
-        const targetCard = cards.find((c) => c.id === mobileSheetCardId);
-if (!targetCard) return null;
-
-const parentCard = targetCard.parent_id
-  ? cards.find((c) => c.id === targetCard.parent_id) || null
-  : null;
-        const doneCount = items.filter((i) => i.is_done).length;
-        const pct = calcProgressPct(doneCount, items.length, targetCard.status);
-        const kids = childrenByParent[targetCard.id] || [];
-        const cardIsNdt = hasCardNdt(targetCard, checklists, kids);
 
         return (
           <div className="fixed inset-0 z-50 overflow-y-auto bg-[#191919] text-[#e6e6e4] md:hidden">

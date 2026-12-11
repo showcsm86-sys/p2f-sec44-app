@@ -3076,7 +3076,9 @@ export default function App() {
         nextDelayEnd = actionDate;
       }
     } else if (nextStatus === 'Closed') {
-      if (!nextActualStart) nextActualStart = actionDate;
+      if (!nextActualStart) {
+        nextActualStart = actionDate;
+      }
       nextCloseDate = actionDate;
       if (wasHold && nextDelayStart && !nextDelayEnd) {
         nextDelayEnd = actionDate;
@@ -4028,17 +4030,28 @@ export default function App() {
     <div className="min-h-screen bg-slate-100 text-slate-900">
       {/* 모바일(md 미만) 기체 내부용 전체창 작업 모달 */}
       {mobileSheetCardId && (() => {
+        const targetCard = cards.find((c) => c.id === mobileSheetCardId);
+        if (!targetCard) return null;
+
+        const parentCard = targetCard.parent_id
+          ? cards.find((c) => c.id === targetCard.parent_id) || null
+          : null;
+        const items = checklists[targetCard.id] || [];
+        const doneCount = items.filter((i) => i.is_done).length;
+        const pct = calcProgressPct(doneCount, items.length, targetCard.status);
+        const kids = childrenByParent[targetCard.id] || [];
+        const cardIsNdt = hasCardNdt(targetCard, checklists, kids);
 
         return (
           <div className="fixed inset-0 z-50 overflow-y-auto bg-[#191919] text-[#e6e6e4] md:hidden">
             <div className="sticky top-0 z-20 flex items-center justify-between gap-2 border-b border-[#2f2f2f] bg-[#202020] px-3.5 py-3">
               <button
-  type="button"
-  onClick={() => setMobileSheetCardId(parentCard ? parentCard.id : null)}
-  className="max-w-[65%] truncate rounded-lg border border-[#3d3d3d] bg-[#2b2b2b] px-3 py-1.5 text-xs font-bold text-white"
->
-  {parentCard ? `← ${parentCard.card_no}` : '← 목록으로'}
-</button>
+                type="button"
+                onClick={() => setMobileSheetCardId(parentCard ? parentCard.id : null)}
+                className="max-w-[65%] truncate rounded-lg border border-[#3d3d3d] bg-[#2b2b2b] px-3 py-1.5 text-xs font-bold text-white"
+              >
+                {parentCard ? `← ${parentCard.card_no}` : '← 목록으로'}
+              </button>
 
               <select
                 value={targetCard.status}
@@ -5126,16 +5139,16 @@ export default function App() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <button
-  type="button"
-  onClick={toggleCompactView}
-  className={`hidden items-center rounded-lg border px-3 py-1.5 text-xs font-bold transition md:inline-flex ${
-    isCompactView
-      ? 'border-slate-800 bg-slate-800 text-white'
-      : 'border-slate-300 bg-slate-50 text-slate-800 hover:bg-slate-100'
-  }`}
->
-  {isCompactView ? '한눈에 보기 ON' : '상세 카드 보기'}
-</button>
+                type="button"
+                onClick={toggleCompactView}
+                className={`hidden items-center rounded-lg border px-3 py-1.5 text-xs font-bold transition md:inline-flex ${
+                  isCompactView
+                    ? 'border-slate-800 bg-slate-800 text-white'
+                    : 'border-slate-300 bg-slate-50 text-slate-800 hover:bg-slate-100'
+                }`}
+              >
+                {isCompactView ? '한눈에 보기 ON' : '상세 카드 보기'}
+              </button>
 
               {hasAnyExpanded && (
                 <button
@@ -6095,7 +6108,7 @@ export default function App() {
                                       className="rounded border border-slate-300 bg-white px-2 py-1.5"
                                     />
                                     <AssigneeSelect
-                                      resetKey={`rcard-${child.id}`}
+                                      resetKey={`rchild-${child.id}`}
                                       value={inlineChildForm.assignee}
                                       onChange={(val) =>
                                         setInlineChildForm((p) => ({ ...p, assignee: val }))
@@ -6108,7 +6121,7 @@ export default function App() {
                                     <button
                                       type="button"
                                       onClick={() => setAddingChildParentId(null)}
-                                      className="rounded border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-700"
+                                      className="rounded border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-700"
                                     >
                                       취소
                                     </button>
@@ -6135,14 +6148,14 @@ export default function App() {
                                     value={inlineItemTitle}
                                     onChange={(e) => setInlineItemTitle(e.target.value)}
                                     placeholder="세부 작업 항목 입력"
-                                    className="min-w-[160px] flex-1 rounded border border-slate-300 bg-white px-2.5 py-1"
+                                    className="min-w-[160px] flex-1 rounded border border-slate-300 bg-white px-2 py-1"
                                   />
                                   <input
                                     type="text"
                                     value={inlineItemCaution}
                                     onChange={(e) => setInlineItemCaution(e.target.value)}
                                     placeholder="주의사항 (선택)"
-                                    className="min-w-[150px] flex-1 rounded border border-rose-200 bg-rose-50/50 px-2.5 py-1"
+                                    className="min-w-[140px] flex-1 rounded border border-rose-200 bg-rose-50/50 px-2 py-1"
                                   />
                                   <button
                                     type="button"
@@ -6155,13 +6168,13 @@ export default function App() {
                                     type="submit"
                                     className="rounded bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-700"
                                   >
-                                    추가
+                                    항목 추가
                                   </button>
                                 </form>
                               )}
 
                               {childExpanded && childRSubCards.length > 0 && (
-                                <div className="mt-2 space-y-1.5 border-l-2 border-indigo-200 pl-2.5">
+                                <div className="mt-2 space-y-1.5 border-l-2 border-indigo-300 pl-2.5">
                                   {childRSubCards.map((rCard) => {
                                     const rItems = checklists[rCard.id] || [];
                                     const rDone = rItems.filter((i) => i.is_done).length;
@@ -6170,30 +6183,31 @@ export default function App() {
                                       rItems.length,
                                       rCard.status
                                     );
-                                    const rHasNdt = hasCardNdt(rCard, checklists);
+                                    const isRSelected = selectedCardIds.includes(rCard.id);
                                     return (
                                       <div
                                         key={rCard.id}
-                                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-indigo-200/80 bg-white px-2.5 py-1.5"
+                                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-indigo-200/80 bg-white px-2.5 py-1.5 text-xs"
                                       >
-                                        <div className="min-w-0 flex-1">
-                                          <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-800">
-                                            <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
-                                              R카드
-                                            </span>
-                                            <span>{rCard.card_no}</span>
-                                            <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-800">
-                                              {rPct}%
-                                            </span>
-                                            {rHasNdt && (
-                                              <span className="rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
-                                                ⚠️ NDT
-                                              </span>
-                                            )}
-                                          </div>
-                                          <div className="truncate text-[11px] text-slate-500">
-                                            {rCard.description}
-                                          </div>
+                                        <div className="flex items-center gap-2">
+                                          <input
+                                            type="checkbox"
+                                            checked={isRSelected}
+                                            onChange={() => toggleSelectCard(rCard.id)}
+                                            className="h-3.5 w-3.5 cursor-pointer rounded border-slate-300"
+                                          />
+                                          <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                                            R카드
+                                          </span>
+                                          <span className="font-bold text-slate-900">
+                                            {rCard.card_no}
+                                          </span>
+                                          <span className="text-slate-600">
+                                            — {rCard.description}
+                                          </span>
+                                          <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-800">
+                                            {rPct}%
+                                          </span>
                                         </div>
                                         <select
                                           value={rCard.status}

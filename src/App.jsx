@@ -4029,9 +4029,11 @@ export default function App() {
       {/* 모바일(md 미만) 기체 내부용 전체창 작업 모달 */}
       {mobileSheetCardId && (() => {
         const targetCard = cards.find((c) => c.id === mobileSheetCardId);
-        if (!targetCard) return null;
+if (!targetCard) return null;
 
-        const items = checklists[targetCard.id] || [];
+const parentCard = targetCard.parent_id
+  ? cards.find((c) => c.id === targetCard.parent_id) || null
+  : null;
         const doneCount = items.filter((i) => i.is_done).length;
         const pct = calcProgressPct(doneCount, items.length, targetCard.status);
         const kids = childrenByParent[targetCard.id] || [];
@@ -4041,12 +4043,12 @@ export default function App() {
           <div className="fixed inset-0 z-50 overflow-y-auto bg-[#191919] text-[#e6e6e4] md:hidden">
             <div className="sticky top-0 z-20 flex items-center justify-between gap-2 border-b border-[#2f2f2f] bg-[#202020] px-3.5 py-3">
               <button
-                type="button"
-                onClick={() => setMobileSheetCardId(null)}
-                className="rounded-lg border border-[#3d3d3d] bg-[#2b2b2b] px-3 py-1.5 text-xs font-bold text-white"
-              >
-                ← 목록으로
-              </button>
+  type="button"
+  onClick={() => setMobileSheetCardId(parentCard ? parentCard.id : null)}
+  className="max-w-[65%] truncate rounded-lg border border-[#3d3d3d] bg-[#2b2b2b] px-3 py-1.5 text-xs font-bold text-white"
+>
+  {parentCard ? `← ${parentCard.card_no}` : '← 목록으로'}
+</button>
 
               <select
                 value={targetCard.status}

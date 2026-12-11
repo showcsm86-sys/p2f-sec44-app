@@ -285,8 +285,24 @@ function splitBulkLine(line) {
 }
 
 // 작업카드 번호 기준 자연 정렬(숫자 자릿수 반영)
+function normalizeCardSortKey(cardNo = '') {
+  return String(cardNo || '')
+    .trim()
+    .replace(/^777-53-40-?/i, '')
+    .trim();
+}
+
 function sortCardsByOrder(a, b) {
-  return String(a.card_no || '').localeCompare(String(b.card_no || ''), undefined, {
+  const keyA = normalizeCardSortKey(a?.card_no);
+  const keyB = normalizeCardSortKey(b?.card_no);
+
+  const byKey = keyA.localeCompare(keyB, undefined, {
+    numeric: true,
+    sensitivity: 'base',
+  });
+  if (byKey !== 0) return byKey;
+
+  return String(a?.card_no || '').localeCompare(String(b?.card_no || ''), undefined, {
     numeric: true,
     sensitivity: 'base',
   });

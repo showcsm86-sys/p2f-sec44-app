@@ -32,6 +32,7 @@ const STORAGE_DELETED_TRASH_KEY = 'p2f_sec44_deleted_trash_v1';
 const STORAGE_ASSIGNEES_KEY = 'p2f_sec44_assignees_v1';
 const STORAGE_ZONES_KEY = 'p2f_sec44_zones_v1';
 const STORAGE_COMPACT_MODE_KEY = 'p2f_sec44_compact_mode_v1';
+const STORAGE_SUBCHECKLIST_PARENTS_KEY = 'p2f_sec44_subchecklist_parents_v1';
 const GANTT_CHANNEL_NAME = 'p2f_sec44_gantt_sync_v1';
 const MAX_LOCAL_BACKUPS = 5;
 const MAX_TRASH_ITEMS = 10;
@@ -994,6 +995,22 @@ export default function App() {
 
   const [cards, setCards] = useState([]);
   const [checklists, setChecklists] = useState({});
+  const [subChecklistParentMap, setSubChecklistParentMap] = useState(() =>
+    loadJson(STORAGE_SUBCHECKLIST_PARENTS_KEY, {})
+  );
+  const [expandedChecklistParentIds, setExpandedChecklistParentIds] = useState({});
+  const [addingSubItemParentId, setAddingSubItemParentId] = useState(null);
+  const [subItemTitleInput, setSubItemTitleInput] = useState('');
+  const [subItemCautionInput, setSubItemCautionInput] = useState('');
+
+  const [checklistConfirmModal, setChecklistConfirmModal] = useState({
+    open: false,
+    mode: 'complete', // 'complete' | 'uncheck'
+    card: null,
+    item: null,
+  });
+  const [togglingChecklist, setTogglingChecklist] = useState(false);
+
   const [selectedCardIds, setSelectedCardIds] = useState([]);
 
   // 한눈에 보기(컴팩트 모드) 및 NDT 빠른 필터 상태
@@ -1094,6 +1111,22 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
 
+  const resolveItemParentId = useCallback(
+    (item) => item?.parent_item_id || subChecklistParentMap[item?.id] || null,
+    [subChecklistParentMap]
+  );
+
+  const getCardEffectiveItems = useCallback(
+    (cardId) => {
+      const raw = checklists[cardId] || [];
+      return raw.map((it) => ({
+        ...it,
+        parent_item_id: it.parent_item_id || subChecklistParentMap[it.id] || null,
+      }));
+    },
+    [checklists, subChecklistParentMap]
+  );
+
   const toggleCompactView = () => {
     setIsCompactView((prev) => {
       const next = !prev;
@@ -1105,10 +1138,12 @@ export default function App() {
   const handleCollapseAll = () => {
     setExpandedParentIds({});
     setExpandedChildIds({});
+    setExpandedChecklistParentIds({});
     setOpenDetailCardId(null);
     setMobileSheetCardId(null);
     setAddingChildParentId(null);
     setAddingItemCardId(null);
+    setAddingSubItemParentId(null);
   };
 
   // 드롭다운 메뉴 바깥 클릭 시 닫기
@@ -1256,7 +1291,7 @@ export default function App() {
     let todayCloseWaitCardCount = 0;
 
     for (const c of cards) {
-      const items = checklists[c.id] || [];
+      const items = getCardEffectiveItems(c.id);
       const doneCount = items.filter((it) => it.is_done).length;
       const pct = calcProgressPct(doneCount, items.length, c.status);
       const parentCard = c.parent_id ? cardById.get(c.parent_id) : null;
@@ -1288,7 +1323,8 @@ export default function App() {
           const { oprNo, body } = parseChecklistTitle(it.title);
           const worker = it.completed_by || c.assignee || '';
           const isNdt = hasNdtKeyword(`${it.title} ${it.caution || ''} ${c.description}`);
-          const noteParts = [];
+          const noteParts = [`완료일: ${shortDate(it.completed_at)}`];
+          if (it.parent_item_id) noteParts.push('하위 체크리스트');
           if (isNdt) noteParts.push('⚠️ NDT 대상');
           if (it.caution) noteParts.push(`주의: ${it.caution}`);
           if (c.note) noteParts.push(c.note.replace(/\n+/g, ' / '));
@@ -1884,6 +1920,7 @@ export default function App() {
     setErrorMsg('');
     setExpandedParentIds({});
     setExpandedChildIds({});
+    setExpandedChecklistParentIds({});
 
     try {
       const { data: allAircraftRows } = await supabase.from('job_cards').select('aircraft_no');
@@ -1922,11 +1959,22 @@ export default function App() {
         if (itemError) throw itemError;
 
         const grouped = {};
+        const dbParentMap = {};
         for (const item of itemRows || []) {
           if (!grouped[item.card_id]) grouped[item.card_id] = [];
           grouped[item.card_id].push(item);
+          if (item.parent_item_id) {
+            dbParentMap[item.id] = item.parent_item_id;
+          }
         }
         setChecklists(grouped);
+        if (Object.keys(dbParentMap).length > 0) {
+          setSubChecklistParentMap((prev) => {
+            const merged = { ...prev, ...dbParentMap };
+            saveJson(STORAGE_SUBCHECKLIST_PARENTS_KEY, merged);
+            return merged;
+          });
+        }
       } else {
         setChecklists({});
       }
@@ -2404,6 +2452,7 @@ export default function App() {
     setOpenSubMenuCardId(null);
     setAddingChildParentId(null);
     setAddingItemCardId(null);
+    setAddingSubItemParentId(null);
     loadAircraftWorkspace(activeAircraft);
   }, [activeAircraft, loadAircraftWorkspace]);
 
@@ -3198,7 +3247,7 @@ export default function App() {
       const unclosed = getUnclosedDescendants(card);
       const linkedCdfs = getLinkedCdfCards(card);
       const cdfNums = linkedCdfs.map((c) => getCdfBadgeLabel(c)).filter(Boolean);
-      const ownItems = checklists[card.id] || [];
+      const ownItems = getCardEffectiveItems(card.id);
       const uncheckedOwnItems = ownItems.filter((it) => !it.is_done);
 
       if (unclosed.length > 0 || cdfNums.length > 0 || uncheckedOwnItems.length > 0) {
@@ -3228,6 +3277,7 @@ export default function App() {
   const handleToggleInlineChildForm = (parentCard, suggestedCardNo = '') => {
     setErrorMsg('');
     setAddingItemCardId(null);
+    setAddingSubItemParentId(null);
     if (!suggestedCardNo && addingChildParentId === parentCard.id) {
       setAddingChildParentId(null);
       return;
@@ -3252,6 +3302,7 @@ export default function App() {
   const handleToggleInlineItemForm = (targetCard) => {
     setErrorMsg('');
     setAddingChildParentId(null);
+    setAddingSubItemParentId(null);
     if (addingItemCardId === targetCard.id) {
       setAddingItemCardId(null);
       return;
@@ -3259,6 +3310,26 @@ export default function App() {
     setAddingItemCardId(targetCard.id);
     setInlineItemTitle('');
     setInlineItemCaution('');
+    if (targetCard.parent_id) {
+      setExpandedParentIds((prev) => ({ ...prev, [targetCard.parent_id]: true }));
+      setExpandedChildIds((prev) => ({ ...prev, [targetCard.id]: true }));
+    } else {
+      setExpandedParentIds((prev) => ({ ...prev, [targetCard.id]: true }));
+    }
+  };
+
+  const handleToggleSubChecklistForm = (targetCard, parentItem) => {
+    setErrorMsg('');
+    setAddingChildParentId(null);
+    setAddingItemCardId(null);
+    if (addingSubItemParentId === parentItem.id) {
+      setAddingSubItemParentId(null);
+      return;
+    }
+    setAddingSubItemParentId(parentItem.id);
+    setSubItemTitleInput('');
+    setSubItemCautionInput('');
+    setExpandedChecklistParentIds((prev) => ({ ...prev, [parentItem.id]: true }));
     if (targetCard.parent_id) {
       setExpandedParentIds((prev) => ({ ...prev, [targetCard.parent_id]: true }));
       setExpandedChildIds((prev) => ({ ...prev, [targetCard.id]: true }));
@@ -3327,11 +3398,84 @@ export default function App() {
     setNoticeMsg(`[${parentCard.card_no}] 하위에 '${inserted.card_no}' 카드가 추가되었습니다.`);
   };
 
-  const appendChecklistItemToState = (cardId, insertedItem) => {
+  const appendChecklistItemToState = (cardId, insertedItem, parentItemId = null) => {
+    const normalized = {
+      ...insertedItem,
+      parent_item_id: insertedItem.parent_item_id || parentItemId || null,
+    };
     setChecklists((prev) => ({
       ...prev,
-      [cardId]: [...(prev[cardId] || []), insertedItem],
+      [cardId]: [...(prev[cardId] || []), normalized],
     }));
+    if (parentItemId && normalized.id) {
+      setSubChecklistParentMap((prev) => {
+        const next = { ...prev, [normalized.id]: parentItemId };
+        saveJson(STORAGE_SUBCHECKLIST_PARENTS_KEY, next);
+        return next;
+      });
+    }
+  };
+
+  const insertChecklistItemRecord = async ({
+    targetCard,
+    title,
+    caution = '',
+    parentItemId = null,
+  }) => {
+    const currentItems = checklists[targetCard.id] || [];
+    const basePayload = {
+      card_id: targetCard.id,
+      title,
+      is_done: false,
+      sort_order: currentItems.length + 1,
+    };
+
+    const payloadWithMeta = {
+      ...basePayload,
+      ...(caution ? { caution } : {}),
+      ...(parentItemId ? { parent_item_id: parentItemId } : {}),
+    };
+
+    const { data, error } = await supabase
+      .from('card_checklist_items')
+      .insert([payloadWithMeta])
+      .select()
+      .single();
+
+    if (!error && data) {
+      return {
+        ...data,
+        ...(caution ? { caution: data.caution || caution } : {}),
+        ...(parentItemId ? { parent_item_id: data.parent_item_id || parentItemId } : {}),
+      };
+    }
+
+    // DB에 parent_item_id 또는 caution 컬럼이 아직 없는 경우에도 안전하게 폴백 저장
+    const fallbackPayload = caution ? { ...basePayload, caution } : basePayload;
+    const { data: fallbackData, error: fallbackErr } = await supabase
+      .from('card_checklist_items')
+      .insert([fallbackPayload])
+      .select()
+      .single();
+
+    if (fallbackErr) {
+      const { data: minData, error: minErr } = await supabase
+        .from('card_checklist_items')
+        .insert([basePayload])
+        .select()
+        .single();
+      if (minErr) throw minErr;
+      return {
+        ...minData,
+        ...(caution ? { caution } : {}),
+        ...(parentItemId ? { parent_item_id: parentItemId } : {}),
+      };
+    }
+
+    return {
+      ...fallbackData,
+      ...(parentItemId ? { parent_item_id: parentItemId } : {}),
+    };
   };
 
   const handleCreateInlineChecklistItem = async (e, targetCard) => {
@@ -3344,70 +3488,78 @@ export default function App() {
     }
 
     setErrorMsg('');
-    const currentItems = checklists[targetCard.id] || [];
-    const basePayload = {
-      card_id: targetCard.id,
-      title,
-      is_done: false,
-      sort_order: currentItems.length + 1,
-    };
+    try {
+      const insertedRow = await insertChecklistItemRecord({
+        targetCard,
+        title,
+        caution,
+        parentItemId: null,
+      });
 
-    let insertedRow = null;
-    if (caution) {
-      const { data, error } = await supabase
-        .from('card_checklist_items')
-        .insert([{ ...basePayload, caution }])
-        .select()
-        .single();
+      if (insertedRow) {
+        appendChecklistItemToState(targetCard.id, insertedRow, null);
+      }
 
-      if (error) {
-        const { data: fallbackData, error: fallbackErr } = await supabase
-          .from('card_checklist_items')
-          .insert([basePayload])
-          .select()
-          .single();
-        if (fallbackErr) {
-          setErrorMsg(fallbackErr.message);
-          return;
-        }
-        insertedRow = fallbackData ? { ...fallbackData, caution } : null;
+      await writeLog({
+        cardId: targetCard.id,
+        cardNo: targetCard.card_no,
+        actionType: 'CHECKLIST',
+        detail: `세부항목 추가: ${title}${caution ? ` (주의: ${caution})` : ''}`,
+        actor: targetCard.assignee || '현장작업자',
+      });
+
+      setInlineItemTitle('');
+      setInlineItemCaution('');
+      if (targetCard.parent_id) {
+        setExpandedParentIds((prev) => ({ ...prev, [targetCard.parent_id]: true }));
+        setExpandedChildIds((prev) => ({ ...prev, [targetCard.id]: true }));
       } else {
-        insertedRow = data;
+        setExpandedParentIds((prev) => ({ ...prev, [targetCard.id]: true }));
       }
-    } else {
-      const { data, error } = await supabase
-        .from('card_checklist_items')
-        .insert([basePayload])
-        .select()
-        .single();
-      if (error) {
-        setErrorMsg(error.message);
-        return;
+      setNoticeMsg(`[${targetCard.card_no}] 세부항목 '${title}'이 추가되었습니다.`);
+    } catch (err) {
+      setErrorMsg(err.message || '세부항목 추가 중 오류가 발생했습니다.');
+    }
+  };
+
+  const handleCreateSubChecklistItem = async (e, targetCard, parentItem) => {
+    e.preventDefault();
+    const title = subItemTitleInput.trim();
+    const caution = subItemCautionInput.trim();
+    if (!title) {
+      setErrorMsg('하위 체크리스트 위치/작업 내용을 입력하세요.');
+      return;
+    }
+
+    setErrorMsg('');
+    try {
+      const insertedRow = await insertChecklistItemRecord({
+        targetCard,
+        title,
+        caution,
+        parentItemId: parentItem.id,
+      });
+
+      if (insertedRow) {
+        appendChecklistItemToState(targetCard.id, insertedRow, parentItem.id);
       }
-      insertedRow = data;
-    }
 
-    if (insertedRow) {
-      appendChecklistItemToState(targetCard.id, insertedRow);
-    }
+      await writeLog({
+        cardId: targetCard.id,
+        cardNo: targetCard.card_no,
+        actionType: 'CHECKLIST',
+        detail: `하위 체크리스트 추가 (${parentItem.title} → ${title})`,
+        actor: targetCard.assignee || '현장작업자',
+      });
 
-    await writeLog({
-      cardId: targetCard.id,
-      cardNo: targetCard.card_no,
-      actionType: 'CHECKLIST',
-      detail: `세부항목 추가: ${title}${caution ? ` (주의: ${caution})` : ''}`,
-      actor: targetCard.assignee || '현장작업자',
-    });
-
-    setInlineItemTitle('');
-    setInlineItemCaution('');
-    if (targetCard.parent_id) {
-      setExpandedParentIds((prev) => ({ ...prev, [targetCard.parent_id]: true }));
-      setExpandedChildIds((prev) => ({ ...prev, [targetCard.id]: true }));
-    } else {
-      setExpandedParentIds((prev) => ({ ...prev, [targetCard.id]: true }));
+      setSubItemTitleInput('');
+      setSubItemCautionInput('');
+      setAddingSubItemParentId(null);
+      setExpandedChecklistParentIds((prev) => ({ ...prev, [parentItem.id]: true }));
+      setNoticeMsg(`'${parentItem.title}' 아래에 하위 항목 '${title}'이 추가되었습니다.`);
+    } catch (err) {
+      setErrorMsg(err.message || '하위 체크리스트 추가 중 오류가 발생했습니다.');
     }
-    setNoticeMsg(`[${targetCard.card_no}] 세부항목 '${title}'이 추가되었습니다.`);
   };
 
   // 체크리스트 항목별 담당자 변경
@@ -3435,15 +3587,25 @@ export default function App() {
     );
   };
 
-  const handleToggleChecklistItem = async (card, item) => {
-    const nextDone = !item.is_done;
+  // 체크/해제 클릭 시 확인 모달 오픈
+  const handleRequestToggleChecklistItem = (card, item) => {
+    setErrorMsg('');
+    setChecklistConfirmModal({
+      open: true,
+      mode: item.is_done ? 'uncheck' : 'complete',
+      card,
+      item,
+    });
+  };
+
+  // 확인 모달에서 확정 시 실제 완료/취소 및 완료일 자동 기록/삭제
+  const executeToggleChecklistItem = async (card, item, forceComplete = null) => {
+    const nextDone = typeof forceComplete === 'boolean' ? forceComplete : !item.is_done;
     const nowIso = new Date().toISOString();
     const assignedWorker = String(item.completed_by || '').trim();
     const itemUpdates = {
       is_done: nextDone,
-      completed_by: nextDone
-        ? assignedWorker || card.assignee || ''
-        : assignedWorker,
+      completed_by: nextDone ? assignedWorker || card.assignee || '' : assignedWorker,
       completed_at: nextDone ? nowIso : null,
     };
 
@@ -3457,7 +3619,7 @@ export default function App() {
       return;
     }
 
-    const currentItems = checklists[card.id] || [];
+    const currentItems = getCardEffectiveItems(card.id);
     const nextItems = currentItems.map((i) => (i.id === item.id ? { ...i, ...itemUpdates } : i));
     const nextChecklistsMap = {
       ...checklists,
@@ -3548,18 +3710,35 @@ export default function App() {
       cardId: card.id,
       cardNo: card.card_no,
       actionType: 'CHECKLIST',
-      detail: `체크 ${nextDone ? '완료' : '해제'}: ${item.title} (${pct}%)`,
+      detail: `체크 ${nextDone ? '완료' : '취소'}: ${item.title} (${pct}%)${
+        nextDone ? ` [완료일: ${checkedDateTime(nowIso)}]` : ' [완료일 삭제]'
+      }`,
       actor: itemUpdates.completed_by || card.assignee || '현장작업자',
     });
 
     setNoticeMsg(
-      `[${card.card_no}] 공정률 ${pct}% 반영됨${
-        nextDone ? ` · 체크일시: ${checkedDateTime(nowIso)}` : ''
+      `[${card.card_no}] '${item.title}' ${
+        nextDone
+          ? `완료 처리됨 · 완료일: ${checkedDateTime(nowIso)} (${pct}%)`
+          : `완료 취소됨 · 완료일 삭제됨 (${pct}%)`
       }${autoStatusNotice}`
     );
   };
 
-  const renderChecklistRow = (targetCard, item) => {
+  const handleConfirmChecklistToggle = async (e) => {
+    e.preventDefault();
+    if (togglingChecklist || !checklistConfirmModal.card || !checklistConfirmModal.item) return;
+    setTogglingChecklist(true);
+    try {
+      const { card, item, mode } = checklistConfirmModal;
+      setChecklistConfirmModal({ open: false, mode: 'complete', card: null, item: null });
+      await executeToggleChecklistItem(card, item, mode === 'complete');
+    } finally {
+      setTogglingChecklist(false);
+    }
+  };
+
+  const renderChecklistRow = (targetCard, item, depth = 0) => {
     const { oprNo, body } = parseChecklistTitle(item.title);
     const highlight = getChecklistHighlightStyle(`${item.title} ${item.caution || ''}`);
     const isNdtItem = hasNdtKeyword(item.title) || hasNdtKeyword(item.caution);
@@ -3567,119 +3746,214 @@ export default function App() {
     const worker = String(item.completed_by || '').trim();
     const hasCustomWorker = Boolean(worker && !assigneeOptions.includes(worker));
 
+    const allCardItems = getCardEffectiveItems(targetCard.id);
+    const subItems = allCardItems.filter((i) => resolveItemParentId(i) === item.id);
+    const subDoneCount = subItems.filter((i) => i.is_done).length;
+    const isSubExpanded = !!expandedChecklistParentIds[item.id];
+    const isAddingSubHere = addingSubItemParentId === item.id;
+
     return (
-      <div
-        key={item.id}
-        className={`group flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
-          isDone ? 'border-slate-200 bg-slate-50/90' : highlight.rowClass
-        }`}
-      >
-        <label className="flex min-w-[180px] flex-1 cursor-pointer items-start gap-2">
-          <input
-            type="checkbox"
-            checked={isDone}
-            onChange={() => handleToggleChecklistItem(targetCard, item)}
-            className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer rounded border-slate-300"
-          />
-
-          <div className="min-w-0 flex-1 leading-snug">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {oprNo && (
-                <span className="inline-flex shrink-0 items-center rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700">
-                  Opr {oprNo}
-                </span>
-              )}
-
-              {highlight.badgeText && (
-                <span
-                  className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${highlight.badgeClass}`}
-                >
-                  {highlight.badgeText}
-                </span>
-              )}
-
-              {isNdtItem && (
-                <span className="inline-flex shrink-0 items-center rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
-                  ⚠️ NDT
-                </span>
-              )}
-
-              <span
-                className={`break-words ${
-                  isDone ? 'text-slate-400 line-through' : 'font-medium text-slate-800'
-                }`}
+      <div key={item.id} className="space-y-1">
+        <div
+          className={`group flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+            depth > 0 ? 'ml-4 border-dashed border-indigo-200 bg-indigo-50/35' : ''
+          } ${isDone ? 'border-slate-200 bg-slate-50/90' : highlight.rowClass}`}
+        >
+          <div className="flex min-w-[180px] flex-1 items-start gap-2">
+            {depth === 0 && (subItems.length > 0 || isAddingSubHere) && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExpandedChecklistParentIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }));
+                }}
+                className="mt-0.5 shrink-0 rounded border border-indigo-300 bg-white px-1.5 py-0.5 text-[10px] font-bold text-indigo-800 hover:bg-indigo-50"
+                title="하위 체크리스트 펼치기/접기"
               >
-                {body}
-              </span>
+                {isSubExpanded ? '▼' : '▶'} {subDoneCount}/{subItems.length}
+              </button>
+            )}
 
-              {item.caution && (
-                <span
-                  title={item.caution}
-                  className="max-w-[260px] truncate rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800"
-                >
-                  ⚠️ {item.caution}
-                </span>
-              )}
-            </div>
+            <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
+              <input
+                type="checkbox"
+                checked={isDone}
+                onChange={() => handleRequestToggleChecklistItem(targetCard, item)}
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer rounded border-slate-300"
+              />
+
+              <div className="min-w-0 flex-1 leading-snug">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {depth > 0 && (
+                    <span className="inline-flex shrink-0 items-center rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                      └ 위치/하위
+                    </span>
+                  )}
+
+                  {oprNo && (
+                    <span className="inline-flex shrink-0 items-center rounded bg-slate-200/90 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700">
+                      Opr {oprNo}
+                    </span>
+                  )}
+
+                  {highlight.badgeText && (
+                    <span
+                      className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${highlight.badgeClass}`}
+                    >
+                      {highlight.badgeText}
+                    </span>
+                  )}
+
+                  {isNdtItem && (
+                    <span className="inline-flex shrink-0 items-center rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                      ⚠️ NDT
+                    </span>
+                  )}
+
+                  <span
+                    className={`break-words ${
+                      isDone ? 'text-slate-400 line-through' : 'font-medium text-slate-800'
+                    }`}
+                  >
+                    {body}
+                  </span>
+
+                  {depth === 0 && subItems.length > 0 && (
+                    <span className="rounded bg-indigo-100/90 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                      하위 {subDoneCount}/{subItems.length}
+                    </span>
+                  )}
+
+                  {item.caution && (
+                    <span
+                      title={item.caution}
+                      className="max-w-[260px] truncate rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800"
+                    >
+                      ⚠️ {item.caution}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </label>
           </div>
-        </label>
 
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
-          <select
-            value={worker}
-            onClick={(e) => e.stopPropagation()}
-            onChange={(e) => {
-              const val = e.target.value;
-              if (val === '__CUSTOM__') {
-                const typed = window.prompt('이 항목 담당자 이름을 입력하세요:', worker);
-                if (typed !== null) {
-                  handleChangeChecklistWorker(targetCard, item, typed);
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {depth === 0 && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleToggleSubChecklistForm(targetCard, item);
+                }}
+                className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                title="위치/작업별 하위 체크리스트 추가"
+              >
+                + 하위
+              </button>
+            )}
+
+            <select
+              value={worker}
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val === '__CUSTOM__') {
+                  const typed = window.prompt('이 항목 담당자 이름을 입력하세요:', worker);
+                  if (typed !== null) {
+                    handleChangeChecklistWorker(targetCard, item, typed);
+                  }
+                } else {
+                  handleChangeChecklistWorker(targetCard, item, val);
                 }
-              } else {
-                handleChangeChecklistWorker(targetCard, item, val);
-              }
-            }}
-            title="항목별 담당자 선택"
-            className={`max-w-[96px] rounded border px-1.5 py-0.5 text-[11px] font-semibold ${
-              worker
-                ? 'border-blue-200 bg-blue-50/90 text-blue-800'
-                : 'border-slate-200 bg-white text-slate-500'
-            }`}
-          >
-            <option value="">담당자</option>
-            {hasCustomWorker && <option value={worker}>{worker}</option>}
-            {assigneeOptions.map((name) => (
-              <option key={name} value={name}>
-                {name}
-              </option>
-            ))}
-            <option value="__CUSTOM__">+직접입력</option>
-          </select>
+              }}
+              title="항목별 담당자 선택"
+              className={`max-w-[96px] rounded border px-1.5 py-0.5 text-[11px] font-semibold ${
+                worker
+                  ? 'border-blue-200 bg-blue-50/90 text-blue-800'
+                  : 'border-slate-200 bg-white text-slate-500'
+              }`}
+            >
+              <option value="">담당자</option>
+              {hasCustomWorker && <option value={worker}>{worker}</option>}
+              {assigneeOptions.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+              <option value="__CUSTOM__">+직접입력</option>
+            </select>
 
-          {isDone && item.completed_at && (
-            <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-              {shortDate(item.completed_at)}
-            </span>
-          )}
+            {isDone && item.completed_at && (
+              <span
+                title={`완료일시: ${checkedDateTime(item.completed_at)}`}
+                className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
+              >
+                완료 {shortDate(item.completed_at)}
+              </span>
+            )}
 
-          <button
-            type="button"
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              openDeleteChecklistModal(targetCard, item);
-            }}
-            className="rounded border border-rose-200 bg-rose-50/80 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 opacity-80 transition-opacity hover:bg-rose-100 group-hover:opacity-100"
-          >
-            삭제
-          </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openDeleteChecklistModal(targetCard, item);
+              }}
+              className="rounded border border-rose-200 bg-rose-50/80 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 opacity-80 transition-opacity hover:bg-rose-100 group-hover:opacity-100"
+            >
+              삭제
+            </button>
+          </div>
         </div>
+
+        {depth === 0 && isAddingSubHere && (
+          <form
+            onSubmit={(e) => handleCreateSubChecklistItem(e, targetCard, item)}
+            className="ml-4 flex flex-wrap items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/75 p-2 text-xs"
+          >
+            <span className="font-bold text-indigo-900">└ 하위 추가:</span>
+            <input
+              type="text"
+              autoFocus
+              value={subItemTitleInput}
+              onChange={(e) => setSubItemTitleInput(e.target.value)}
+              placeholder="예: STA 1308 LBL Remove / STA 1340 RBL Install"
+              className="min-w-[180px] flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+            />
+            <input
+              type="text"
+              value={subItemCautionInput}
+              onChange={(e) => setSubItemCautionInput(e.target.value)}
+              placeholder="주의사항/위치메모 (선택)"
+              className="min-w-[130px] rounded border border-rose-200 bg-white px-2 py-1 text-xs"
+            />
+            <button
+              type="button"
+              onClick={() => setAddingSubItemParentId(null)}
+              className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600"
+            >
+              취소
+            </button>
+            <button
+              type="submit"
+              className="rounded bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700"
+            >
+              추가
+            </button>
+          </form>
+        )}
+
+        {depth === 0 && isSubExpanded && subItems.length > 0 && (
+          <div className="space-y-1">
+            {subItems.map((subIt) => renderChecklistRow(targetCard, subIt, depth + 1))}
+          </div>
+        )}
       </div>
     );
   };
 
   const renderInlineDetailPanel = (targetCard) => {
-    const items = checklists[targetCard.id] || [];
+    const items = getCardEffectiveItems(targetCard.id);
     const doneCount = items.filter((i) => i.is_done).length;
     const pct = calcProgressPct(doneCount, items.length, targetCard.status);
     const stageLabel = getWorkStageLabel(doneCount, items.length, targetCard.status);
@@ -3972,8 +4246,10 @@ export default function App() {
             c.description.toLowerCase().includes(q) ||
             (c.sta || '').toLowerCase().includes(q) ||
             (c.assignee || '').toLowerCase().includes(q) ||
-            (checklists[c.id] || []).some((it) =>
-              (it.completed_by || '').toLowerCase().includes(q)
+            (checklists[c.id] || []).some(
+              (it) =>
+                (it.title || '').toLowerCase().includes(q) ||
+                (it.completed_by || '').toLowerCase().includes(q)
             )
         );
 
@@ -4023,11 +4299,131 @@ export default function App() {
   const hasAnyExpanded =
     Object.values(expandedParentIds).some(Boolean) ||
     Object.values(expandedChildIds).some(Boolean) ||
+    Object.values(expandedChecklistParentIds).some(Boolean) ||
     openDetailCardId !== null ||
     mobileSheetCardId !== null;
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
+      {/* 체크리스트 완료 / 취소 확인 모달 */}
+      {checklistConfirmModal.open && checklistConfirmModal.card && checklistConfirmModal.item && (() => {
+        const cCard = checklistConfirmModal.card;
+        const cItem = checklistConfirmModal.item;
+        const isCompleting = checklistConfirmModal.mode === 'complete';
+        const { oprNo, body } = parseChecklistTitle(cItem.title);
+        const allItems = getCardEffectiveItems(cCard.id);
+        const subItems = allItems.filter((i) => resolveItemParentId(i) === cItem.id);
+        const uncheckedSubs = subItems.filter((i) => !i.is_done);
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 p-4">
+            <form
+              onSubmit={handleConfirmChecklistToggle}
+              className={`w-full max-w-md space-y-3 rounded-2xl border bg-white p-5 text-xs shadow-2xl ${
+                isCompleting ? 'border-emerald-300' : 'border-amber-300'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <h3
+                  className={`text-sm font-extrabold ${
+                    isCompleting ? 'text-emerald-900' : 'text-amber-900'
+                  }`}
+                >
+                  {isCompleting
+                    ? '이 작업 끝난 거 맞습니까?'
+                    : '이 작업 완료를 취소하겠습니까?'}
+                </h3>
+                <span
+                  className={`rounded px-2 py-0.5 font-bold ${
+                    isCompleting
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-900'
+                  }`}
+                >
+                  {isCompleting ? '완료 체크' : '완료 취소'}
+                </span>
+              </div>
+
+              <div
+                className={`space-y-1.5 rounded-xl border p-3 ${
+                  isCompleting
+                    ? 'border-emerald-200 bg-emerald-50/60 text-slate-900'
+                    : 'border-amber-200 bg-amber-50/70 text-slate-900'
+                }`}
+              >
+                <div className="text-[11px] font-bold text-slate-600">
+                  카드: [{cCard.card_no}] {cCard.zone ? `· ${cCard.zone}` : ''}{' '}
+                  {cCard.sta ? `· ${cCard.sta}` : ''}
+                </div>
+                <div className="text-sm font-bold text-slate-950">
+                  {oprNo ? `[Opr ${oprNo}] ${body}` : cItem.title}
+                </div>
+                {cItem.caution && (
+                  <div className="rounded bg-rose-100/80 px-2 py-1 text-[11px] font-semibold text-rose-800">
+                    ⚠️ 주의사항: {cItem.caution}
+                  </div>
+                )}
+                {cItem.completed_by && (
+                  <div className="text-[11px] text-slate-600">
+                    담당자: <strong>{cItem.completed_by}</strong>
+                  </div>
+                )}
+                {!isCompleting && cItem.completed_at && (
+                  <div className="text-[11px] text-amber-800">
+                    현재 기록된 완료일: <strong>{checkedDateTime(cItem.completed_at)}</strong> →
+                    취소 시 완료일이 삭제됩니다.
+                  </div>
+                )}
+                {isCompleting && (
+                  <div className="text-[11px] text-emerald-800">
+                    확정 시 오늘 날짜(<strong>{todayStr()}</strong>)가 이 항목의 완료일로 자동
+                    기록됩니다.
+                  </div>
+                )}
+                {isCompleting && uncheckedSubs.length > 0 && (
+                  <div className="rounded border border-amber-300 bg-amber-100/80 px-2 py-1 text-[11px] font-semibold text-amber-950">
+                    참고: 아직 미완료인 하위 체크리스트 {uncheckedSubs.length}건이 있습니다.
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={togglingChecklist}
+                  onClick={() =>
+                    setChecklistConfirmModal({
+                      open: false,
+                      mode: 'complete',
+                      card: null,
+                      item: null,
+                    })
+                  }
+                  className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 font-bold text-slate-700 hover:bg-slate-100"
+                >
+                  아니오 (취소)
+                </button>
+                <button
+                  type="submit"
+                  disabled={togglingChecklist}
+                  className={`rounded-lg px-4 py-1.5 font-bold text-white disabled:opacity-50 ${
+                    isCompleting
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : 'bg-amber-600 hover:bg-amber-700'
+                  }`}
+                >
+                  {togglingChecklist
+                    ? '처리 중...'
+                    : isCompleting
+                    ? '네, 끝났습니다 (완료일 기록)'
+                    : '네, 완료 취소 (날짜 삭제)'}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+
       {/* 모바일(md 미만) 기체 내부용 전체창 작업 모달 */}
       {mobileSheetCardId && (() => {
         const targetCard = cards.find((c) => c.id === mobileSheetCardId);
@@ -4036,11 +4432,12 @@ export default function App() {
         const parentCard = targetCard.parent_id
           ? cards.find((c) => c.id === targetCard.parent_id) || null
           : null;
-        const items = checklists[targetCard.id] || [];
+        const items = getCardEffectiveItems(targetCard.id);
         const doneCount = items.filter((i) => i.is_done).length;
         const pct = calcProgressPct(doneCount, items.length, targetCard.status);
         const kids = childrenByParent[targetCard.id] || [];
         const cardIsNdt = hasCardNdt(targetCard, checklists, kids);
+        const topLevelItems = items.filter((i) => !resolveItemParentId(i));
 
         return (
           <div className="fixed inset-0 z-50 overflow-y-auto bg-[#191919] text-[#e6e6e4] md:hidden">
@@ -4096,24 +4493,26 @@ export default function App() {
                   </span>
                   <span className="text-sky-300">{pct}%</span>
                 </div>
-                {items.length === 0 ? (
+                {topLevelItems.length === 0 ? (
                   <p className="text-neutral-400">등록된 세부 체크리스트가 없습니다.</p>
                 ) : (
-                  <div className="space-y-1.5">
-                    {items.map((item) => {
+                  <div className="space-y-2">
+                    {topLevelItems.map((item) => {
                       const isDone = !!item.is_done;
                       const itemNdt = hasNdtKeyword(item.title) || hasNdtKeyword(item.caution);
                       const worker = String(item.completed_by || '').trim();
+                      const subItems = items.filter((i) => resolveItemParentId(i) === item.id);
+
                       return (
                         <div
                           key={item.id}
-                          className="rounded-lg border border-[#323232] bg-[#181818] p-2.5"
+                          className="space-y-1.5 rounded-lg border border-[#323232] bg-[#181818] p-2.5"
                         >
                           <label className="flex items-start gap-2.5">
                             <input
                               type="checkbox"
                               checked={isDone}
-                              onChange={() => handleToggleChecklistItem(targetCard, item)}
+                              onChange={() => handleRequestToggleChecklistItem(targetCard, item)}
                               className="mt-0.5 h-4 w-4 shrink-0 rounded border-neutral-500"
                             />
                             <span
@@ -4129,8 +4528,12 @@ export default function App() {
                               {item.title}
                             </span>
                           </label>
-                          <div className="mt-2 flex items-center justify-between pl-6">
-                            <span className="text-[11px] text-neutral-400">담당</span>
+                          <div className="flex items-center justify-between pl-6">
+                            <span className="text-[11px] text-emerald-300">
+                              {isDone && item.completed_at
+                                ? `완료 ${shortDate(item.completed_at)}`
+                                : '미완료'}
+                            </span>
                             <select
                               value={worker}
                               onChange={(e) => {
@@ -4155,6 +4558,45 @@ export default function App() {
                               <option value="__CUSTOM__">+ 직접입력</option>
                             </select>
                           </div>
+
+                          {subItems.length > 0 && (
+                            <div className="mt-1.5 space-y-1.5 border-l border-indigo-500/50 pl-3">
+                              {subItems.map((subIt) => {
+                                const subDone = !!subIt.is_done;
+                                return (
+                                  <div
+                                    key={subIt.id}
+                                    className="rounded border border-[#2c2c2c] bg-[#141414] p-2"
+                                  >
+                                    <label className="flex items-start gap-2">
+                                      <input
+                                        type="checkbox"
+                                        checked={subDone}
+                                        onChange={() =>
+                                          handleRequestToggleChecklistItem(targetCard, subIt)
+                                        }
+                                        className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-neutral-500"
+                                      />
+                                      <span
+                                        className={`flex-1 text-[11px] ${
+                                          subDone
+                                            ? 'text-neutral-500 line-through'
+                                            : 'text-neutral-200'
+                                        }`}
+                                      >
+                                        └ {subIt.title}
+                                      </span>
+                                    </label>
+                                    {subDone && subIt.completed_at && (
+                                      <div className="mt-1 pl-5 text-[10px] text-emerald-300">
+                                        완료 {shortDate(subIt.completed_at)}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -5457,8 +5899,9 @@ export default function App() {
             filteredMainCards.map((main) => {
               const kids = childrenByParent[main.id] || [];
               const linkedCdfs = getLinkedCdfCards(main);
-              const ownChecklist = checklists[main.id] || [];
-              const hasNestedItems = kids.length > 0 || ownChecklist.length > 0;
+              const ownChecklist = getCardEffectiveItems(main.id);
+              const topLevelMainChecklist = ownChecklist.filter((i) => !resolveItemParentId(i));
+              const hasNestedItems = kids.length > 0 || topLevelMainChecklist.length > 0;
               const expanded = isParentExpanded(main.id);
               const isDetailOpenHere = openDetailCardId === main.id;
               const isAddingChildHere = addingChildParentId === main.id;
@@ -5471,7 +5914,7 @@ export default function App() {
               const mainOwnPct = calcProgressPct(mainOwnDone, ownChecklist.length, main.status);
 
               const allGroupCards = [main, ...kids];
-              const allGroupItems = allGroupCards.flatMap((c) => checklists[c.id] || []);
+              const allGroupItems = allGroupCards.flatMap((c) => getCardEffectiveItems(c.id));
               const groupDone = allGroupItems.filter((i) => i.is_done).length;
               const groupPct = calcProgressPct(groupDone, allGroupItems.length, main.status);
               const groupStage = getWorkStageLabel(groupDone, allGroupItems.length, main.status);
@@ -5495,7 +5938,7 @@ export default function App() {
                             }}
                             className="rounded border border-[#3d3d3d] bg-[#2b2b2b] px-1.5 py-0.5 text-[10px] font-bold text-neutral-200"
                           >
-                            {expanded ? '▼' : '▶'} {kids.length + ownChecklist.length}
+                            {expanded ? '▼' : '▶'} {kids.length + topLevelMainChecklist.length}
                           </button>
                         )}
                         <span className="truncate text-xs font-bold text-white">{main.card_no}</span>
@@ -5551,7 +5994,8 @@ export default function App() {
                             className="shrink-0 rounded border border-slate-300 bg-slate-50 px-1.5 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-200"
                             title={expanded ? '하위/체크 접기' : '하위/체크 펼치기'}
                           >
-                            {expanded ? '▼' : '▶'} {kids.length + ownChecklist.length}
+                            {expanded ? '▼' : '▶'}{' '}
+                            {kids.length + topLevelMainChecklist.length}
                           </button>
                         )}
 
@@ -5664,7 +6108,7 @@ export default function App() {
                         <select
                           value={main.status}
                           onChange={(e) => handleStatusChange(main, e.target.value)}
-                          className={`rounded-lg border px-2 py-1 text-xs font-semibold ${getStatusBadgeStyle(
+                          className={`rounded-lg border px-2 py-1 text-xs font-bold ${getStatusBadgeStyle(
                             main.status
                           )}`}
                         >
@@ -5680,23 +6124,14 @@ export default function App() {
                           onClick={() =>
                             setOpenMainMenuCardId((prev) => (prev === main.id ? null : main.id))
                           }
-                          className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                          className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-200"
+                          title="추가 작업"
                         >
-                          + 추가
+                          ⋯
                         </button>
 
                         {openMainMenuCardId === main.id && (
-                          <div className="absolute right-0 top-8 z-20 w-44 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-lg">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setOpenMainMenuCardId(null);
-                                openCdfCreationModal(main.id);
-                              }}
-                              className="w-full rounded-lg px-2.5 py-1.5 text-left font-semibold text-rose-700 hover:bg-rose-50"
-                            >
-                              + CDF 생성
-                            </button>
+                          <div className="absolute right-0 top-8 z-30 w-44 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-xl">
                             <button
                               type="button"
                               onClick={() => {
@@ -5717,30 +6152,39 @@ export default function App() {
                             >
                               + 세부항목 추가
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenMainMenuCardId(null);
+                                openCdfCreationModal(main.id);
+                              }}
+                              className="w-full rounded-lg px-2.5 py-1.5 text-left font-semibold text-rose-700 hover:bg-rose-50"
+                            >
+                              + CDF 생성
+                            </button>
                           </div>
                         )}
                       </div>
                     </div>
 
-                    {isDetailOpenHere && renderInlineDetailPanel(main)}
-
                     {isAddingChildHere && (
                       <form
                         onSubmit={(e) => handleCreateInlineChildCard(e, main)}
-                        className="mt-2.5 space-y-2 rounded-lg border border-blue-200 bg-blue-50/60 p-2.5 text-xs"
+                        className="mt-2.5 space-y-2 rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs"
                       >
-                        <div className="font-bold text-blue-800">
-                          {main.card_no} 하위 작업카드 추가
+                        <div className="font-bold text-blue-900">
+                          [{main.card_no}] 하위 카드 바로 추가
                         </div>
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                           <input
                             type="text"
+                            autoFocus
                             value={inlineChildForm.card_no}
                             onChange={(e) =>
                               setInlineChildForm((p) => ({ ...p, card_no: e.target.value }))
                             }
-                            placeholder="하위 카드번호 (예: ...-SM1 또는 ...-R01)"
-                            className="rounded border border-slate-300 bg-white px-2.5 py-1.5"
+                            placeholder="하위 카드번호"
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
                           />
                           <input
                             type="text"
@@ -5748,8 +6192,8 @@ export default function App() {
                             onChange={(e) =>
                               setInlineChildForm((p) => ({ ...p, description: e.target.value }))
                             }
-                            placeholder="하위 작업 설명"
-                            className="rounded border border-slate-300 bg-white px-2.5 py-1.5 sm:col-span-2"
+                            placeholder="하위 작업 내용"
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 sm:col-span-2"
                           />
                         </div>
                         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -5758,7 +6202,7 @@ export default function App() {
                             onChange={(e) =>
                               setInlineChildForm((p) => ({ ...p, zone: e.target.value }))
                             }
-                            className="rounded border border-slate-300 bg-white px-2 py-1.5"
+                            className="rounded-lg border border-slate-300 bg-white px-2 py-1.5"
                           >
                             {cardZoneOptions.map((z) => (
                               <option key={z} value={z}>
@@ -5772,8 +6216,8 @@ export default function App() {
                             onChange={(e) =>
                               setInlineChildForm((p) => ({ ...p, sta: e.target.value }))
                             }
-                            placeholder="STA (예: STA 1308)"
-                            className="rounded border border-slate-300 bg-white px-2 py-1.5"
+                            placeholder="STA"
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
                           />
                           <input
                             type="text"
@@ -5781,32 +6225,32 @@ export default function App() {
                             onChange={(e) =>
                               setInlineChildForm((p) => ({ ...p, bl: e.target.value }))
                             }
-                            placeholder="BL (예: LBL)"
-                            className="rounded border border-slate-300 bg-white px-2 py-1.5"
+                            placeholder="BL"
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
                           />
                           <AssigneeSelect
-                            resetKey={`child-${main.id}`}
+                            resetKey={`child-${main.id}-${inlineChildForm.card_no}`}
                             value={inlineChildForm.assignee}
                             onChange={(val) =>
                               setInlineChildForm((p) => ({ ...p, assignee: val }))
                             }
                             options={assigneeOptions}
-                            className="py-1.5"
+                            className="rounded-lg py-1.5"
                           />
                         </div>
                         <div className="flex justify-end gap-1.5">
                           <button
                             type="button"
                             onClick={() => setAddingChildParentId(null)}
-                            className="rounded border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-700"
+                            className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-600"
                           >
                             취소
                           </button>
                           <button
                             type="submit"
-                            className="rounded bg-blue-600 px-3 py-1 font-semibold text-white hover:bg-blue-700"
+                            className="rounded-lg bg-blue-600 px-3.5 py-1 font-bold text-white hover:bg-blue-700"
                           >
-                            하위카드 등록
+                            하위 카드 저장
                           </button>
                         </div>
                       </form>
@@ -5815,159 +6259,154 @@ export default function App() {
                     {isAddingMainItemHere && (
                       <form
                         onSubmit={(e) => handleCreateInlineChecklistItem(e, main)}
-                        className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 text-xs"
+                        className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 p-2.5 text-xs"
                       >
-                        <span className="font-bold text-emerald-800">{main.card_no} 세부항목:</span>
+                        <span className="font-bold text-emerald-900">
+                          [{main.card_no}] 세부항목 추가:
+                        </span>
                         <input
                           type="text"
+                          autoFocus
                           value={inlineItemTitle}
                           onChange={(e) => setInlineItemTitle(e.target.value)}
-                          placeholder="예: 패스너 체결 확인 / Sealant 도포 / PT·HFEC·NDI 검사"
-                          className="min-w-[180px] flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5"
+                          placeholder="예: Opr 020 REMOVE BRACKET AT STA 1308"
+                          className="min-w-[180px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
                         />
                         <input
                           type="text"
                           value={inlineItemCaution}
                           onChange={(e) => setInlineItemCaution(e.target.value)}
-                          placeholder="주의사항 (선택: 예) 엣지마진 2D / WET)"
-                          className="min-w-[180px] flex-1 rounded border border-rose-200 bg-rose-50/50 px-2.5 py-1.5"
+                          placeholder="주의사항 (선택)"
+                          className="min-w-[130px] rounded-lg border border-rose-200 bg-white px-2.5 py-1.5"
                         />
                         <button
                           type="button"
                           onClick={() => setAddingItemCardId(null)}
-                          className="rounded border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-700"
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-600"
                         >
                           닫기
                         </button>
                         <button
                           type="submit"
-                          className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-700"
+                          className="rounded-lg bg-emerald-600 px-3 py-1 font-bold text-white hover:bg-emerald-700"
                         >
-                          항목 추가
+                          추가
                         </button>
                       </form>
                     )}
 
-                    {ownChecklist.length > 0 && expanded && (
-                      <div className="mt-2.5 space-y-1.5 rounded-lg border border-emerald-100 bg-emerald-50/35 px-3 py-2 text-xs">
-                        <div className="flex items-center justify-between text-[11px] font-bold text-emerald-800">
-                          <span>
-                            {main.card_no} 세부 체크리스트 ({mainOwnDone}/{ownChecklist.length})
-                          </span>
-                          <span>공정률 {mainOwnPct}%</span>
-                        </div>
-                        {ownChecklist.map((item) => renderChecklistRow(main, item))}
-                      </div>
-                    )}
+                    {isDetailOpenHere && renderInlineDetailPanel(main)}
 
-                    {kids.length > 0 && expanded && (
+                    {expanded && (
                       <div className="mt-2.5 space-y-2 border-l-2 border-blue-200 pl-3">
+                        {topLevelMainChecklist.length > 0 && (
+                          <div className="space-y-1.5 rounded-lg bg-slate-50 p-2">
+                            <div className="flex items-center justify-between text-[11px] font-bold text-slate-600">
+                              <span>
+                                메인 세부 체크리스트 ({mainOwnDone}/{ownChecklist.length})
+                              </span>
+                              <span>{mainOwnPct}%</span>
+                            </div>
+                            {topLevelMainChecklist.map((item) =>
+                              renderChecklistRow(main, item, 0)
+                            )}
+                          </div>
+                        )}
+
                         {kids.map((child) => {
-                          const items = checklists[child.id] || [];
-                          const doneCount = items.filter((i) => i.is_done).length;
-                          const childPct = calcProgressPct(doneCount, items.length, child.status);
-                          const childStage = getWorkStageLabel(doneCount, items.length, child.status);
-                          const childExpanded = isChildExpanded(child.id);
+                          const cItems = getCardEffectiveItems(child.id);
+                          const topLevelChildItems = cItems.filter(
+                            (i) => !resolveItemParentId(i)
+                          );
+                          const cDone = cItems.filter((i) => i.is_done).length;
+                          const cPct = calcProgressPct(cDone, cItems.length, child.status);
+                          const cStage = getWorkStageLabel(cDone, cItems.length, child.status);
+                          const cExpanded = isChildExpanded(child.id);
                           const isChildDetailOpen = openDetailCardId === child.id;
                           const isAddingChildItemHere = addingItemCardId === child.id;
-                          const isAddingRUnderCdfHere = addingChildParentId === child.id;
-                          const childStatusDates = getStatusDateSummary(child);
                           const isChildSelected = selectedCardIds.includes(child.id);
-                          const childHasNdt = hasCardNdt(child, checklists);
                           const childIsCdf = isCdfCard(child);
-                          const isChildClosePending = child.status === 'Card close 대기';
                           const childRSubCards = childrenByParent[child.id] || [];
+                          const childHasNdt = hasCardNdt(child, checklists, childRSubCards);
+                          const isChildClosePending = child.status === 'Card close 대기';
 
                           return (
                             <div
                               key={child.id}
-                              className={`rounded-lg border px-2.5 py-2 text-xs ${
-                                isChildClosePending
-                                  ? 'border-violet-300 bg-violet-50/45'
-                                  : childIsCdf
-                                  ? 'border-rose-200/90 bg-rose-50/45'
-                                  : 'border-slate-200/80 bg-slate-50'
-                              } ${
-                                isChildDetailOpen ? 'bg-blue-50/70 ring-1 ring-blue-300' : ''
+                              className={`rounded-lg border p-2.5 ${
+                                childIsCdf
+                                  ? 'border-rose-200 bg-rose-50/45'
+                                  : isChildClosePending
+                                  ? 'border-violet-200 bg-violet-50/45'
+                                  : 'border-slate-200 bg-slate-50/70'
                               }`}
                             >
-                              <div className="flex flex-wrap items-start justify-between gap-2">
-                                <div className="flex items-start gap-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex min-w-0 flex-1 items-center gap-2">
                                   <input
                                     type="checkbox"
                                     checked={isChildSelected}
                                     onChange={() => toggleSelectCard(child.id)}
-                                    className="mt-0.5 h-3.5 w-3.5 cursor-pointer rounded border-slate-300"
-                                    title="하위 카드 선택"
+                                    className="h-3.5 w-3.5 shrink-0 cursor-pointer rounded border-slate-300"
+                                    title="하위카드 선택"
                                   />
-                                  {(items.length > 0 || childRSubCards.length > 0) && (
+                                  {(topLevelChildItems.length > 0 ||
+                                    childRSubCards.length > 0) && (
                                     <button
                                       type="button"
                                       onClick={() => toggleExpandChild(child.id)}
-                                      className="mt-0.5 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
-                                      title={
-                                        childExpanded ? '세부항목/연계 접기' : '세부항목/연계 펼치기'
-                                      }
+                                      className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-bold text-slate-700"
                                     >
-                                      {childExpanded ? '▼' : '▶'}{' '}
-                                      {items.length + childRSubCards.length}
+                                      {cExpanded ? '▼' : '▶'}{' '}
+                                      {topLevelChildItems.length + childRSubCards.length}
                                     </button>
                                   )}
-                                  <div>
-                                    <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-800">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-1.5">
                                       {childIsCdf && (
-                                        <span className="rounded border border-rose-300 bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
+                                        <span className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
                                           CDF
                                         </span>
                                       )}
-                                      <span>{child.card_no}</span>
                                       {isChildClosePending && (
-                                        <span className="rounded-full border border-violet-300 bg-violet-100 px-1.5 py-0.5 text-[10px] font-bold text-violet-900">
-                                          📋 Card close 대기
+                                        <span className="rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-bold text-violet-900">
+                                          Card close 대기
                                         </span>
                                       )}
-                                      {childRSubCards.length > 0 && (
-                                        <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
-                                          R카드 {childRSubCards.length}건
-                                        </span>
-                                      )}
-                                      <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-800">
-                                        {childPct}%
+                                      <span className="text-xs font-bold text-slate-800">
+                                        {child.card_no}
+                                      </span>
+                                      <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-bold text-indigo-800">
+                                        {cPct}%
                                       </span>
                                       {childHasNdt && (
                                         <span className="rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
                                           ⚠️ NDT
                                         </span>
                                       )}
-                                      {items.length > 0 && (
-                                        <span className="text-[11px] text-blue-600">
-                                          ({doneCount}/{items.length})
-                                        </span>
-                                      )}
                                     </div>
-                                    <div className="text-slate-500">{child.description}</div>
-                                    <div className="mt-0.5 flex flex-wrap gap-2 text-[11px] font-medium text-emerald-700">
-                                      <span>공정: {childStage}</span>
-                                      {childStatusDates && (
-                                        <span className="text-slate-600">· {childStatusDates}</span>
-                                      )}
-                                      {child.sta && <span>· {child.sta}</span>}
-                                      {child.assignee && <span>· 담당: {child.assignee}</span>}
+                                    <div className="text-xs text-slate-600">{child.description}</div>
+                                    <div className="text-[11px] text-indigo-700">
+                                      {cStage}
+                                      {child.assignee ? ` · 담당: ${child.assignee}` : ''}
+                                      {child.delay_tag && child.delay_tag !== '없음'
+                                        ? ` · 지연: ${child.delay_tag}`
+                                        : ''}
                                     </div>
                                   </div>
                                 </div>
 
                                 <div
                                   data-dropdown-root="true"
-                                  className="relative flex items-center gap-1.5"
+                                  className="relative flex shrink-0 items-center gap-1.5"
                                 >
                                   <button
                                     type="button"
                                     onClick={() => handleToggleDetailDrawer(child.id)}
-                                    className={`rounded px-2 py-1 text-[11px] font-semibold transition ${
+                                    className={`rounded-lg px-2 py-1 text-[11px] font-semibold ${
                                       isChildDetailOpen
                                         ? 'bg-blue-600 text-white'
-                                        : 'bg-white text-slate-700 ring-1 ring-slate-300 hover:bg-slate-100'
+                                        : 'bg-white text-slate-700 hover:bg-slate-200'
                                     }`}
                                   >
                                     {isChildDetailOpen ? '닫기' : '상세'}
@@ -5975,9 +6414,8 @@ export default function App() {
 
                                   <select
                                     value={child.status}
-                                    onClick={(e) => e.stopPropagation()}
                                     onChange={(e) => handleStatusChange(child, e.target.value)}
-                                    className={`rounded border px-2 py-1 text-xs font-semibold ${getStatusBadgeStyle(
+                                    className={`rounded-lg border px-2 py-1 text-[11px] font-bold ${getStatusBadgeStyle(
                                       child.status
                                     )}`}
                                   >
@@ -5995,26 +6433,14 @@ export default function App() {
                                         prev === child.id ? null : child.id
                                       )
                                     }
-                                    className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100"
-                                    title="추가 작업"
+                                    className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-200"
+                                    title="하위 추가 작업"
                                   >
                                     ⋯
                                   </button>
 
                                   {openSubMenuCardId === child.id && (
-                                    <div className="absolute right-0 top-8 z-20 w-44 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-lg">
-                                      {childIsCdf && (
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setOpenSubMenuCardId(null);
-                                            handleToggleInlineChildForm(child);
-                                          }}
-                                          className="w-full rounded-lg px-2.5 py-1.5 text-left font-semibold text-indigo-700 hover:bg-indigo-50"
-                                        >
-                                          + 하위카드(R01)
-                                        </button>
-                                      )}
+                                    <div className="absolute right-0 top-8 z-30 w-44 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-xl">
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -6025,33 +6451,42 @@ export default function App() {
                                       >
                                         + 세부항목 추가
                                       </button>
+                                      {childIsCdf && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setOpenSubMenuCardId(null);
+                                            const baseNo = String(child.card_no).replace(
+                                              /^CDF[-:]?\s*/i,
+                                              ''
+                                            );
+                                            handleToggleInlineChildForm(
+                                              child,
+                                              `${baseNo}-R0${childRSubCards.length + 1}`
+                                            );
+                                          }}
+                                          className="w-full rounded-lg px-2.5 py-1.5 text-left font-semibold text-rose-700 hover:bg-rose-50"
+                                        >
+                                          + R카드 추가
+                                        </button>
+                                      )}
                                     </div>
                                   )}
                                 </div>
                               </div>
 
-                              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
-                                <div
-                                  className={`h-full transition-all duration-200 ${
-                                    isChildClosePending ? 'bg-violet-600' : 'bg-emerald-600'
-                                  }`}
-                                  style={{ width: `${childPct}%` }}
-                                />
-                              </div>
-
-                              {isChildDetailOpen && renderInlineDetailPanel(child)}
-
-                              {isAddingRUnderCdfHere && (
+                              {addingChildParentId === child.id && (
                                 <form
                                   onSubmit={(e) => handleCreateInlineChildCard(e, child)}
-                                  className="mt-2 space-y-2 rounded-lg border border-indigo-200 bg-indigo-50/70 p-2.5 text-xs"
+                                  className="mt-2 space-y-2 rounded-lg border border-rose-200 bg-rose-50/70 p-2.5 text-xs"
                                 >
-                                  <div className="font-bold text-indigo-900">
-                                    CDF [{child.card_no}] 연계 하위 R카드(R01/R02) 등록
+                                  <div className="font-bold text-rose-900">
+                                    [{child.card_no}] 연계 R카드 추가
                                   </div>
                                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                                     <input
                                       type="text"
+                                      autoFocus
                                       value={inlineChildForm.card_no}
                                       onChange={(e) =>
                                         setInlineChildForm((p) => ({
@@ -6059,8 +6494,8 @@ export default function App() {
                                           card_no: e.target.value,
                                         }))
                                       }
-                                      placeholder="R카드 번호 (예: ...-R01)"
-                                      className="rounded border border-slate-300 bg-white px-2.5 py-1.5"
+                                      placeholder="R카드 번호"
+                                      className="rounded border border-slate-300 bg-white px-2.5 py-1"
                                     />
                                     <input
                                       type="text"
@@ -6072,64 +6507,22 @@ export default function App() {
                                         }))
                                       }
                                       placeholder="R카드 작업 내용"
-                                      className="rounded border border-slate-300 bg-white px-2.5 py-1.5 sm:col-span-2"
-                                    />
-                                  </div>
-                                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                                    <select
-                                      value={inlineChildForm.zone}
-                                      onChange={(e) =>
-                                        setInlineChildForm((p) => ({ ...p, zone: e.target.value }))
-                                      }
-                                      className="rounded border border-slate-300 bg-white px-2 py-1.5"
-                                    >
-                                      {cardZoneOptions.map((z) => (
-                                        <option key={z} value={z}>
-                                          {z}
-                                        </option>
-                                      ))}
-                                    </select>
-                                    <input
-                                      type="text"
-                                      value={inlineChildForm.sta}
-                                      onChange={(e) =>
-                                        setInlineChildForm((p) => ({ ...p, sta: e.target.value }))
-                                      }
-                                      placeholder="STA"
-                                      className="rounded border border-slate-300 bg-white px-2 py-1.5"
-                                    />
-                                    <input
-                                      type="text"
-                                      value={inlineChildForm.bl}
-                                      onChange={(e) =>
-                                        setInlineChildForm((p) => ({ ...p, bl: e.target.value }))
-                                      }
-                                      placeholder="BL"
-                                      className="rounded border border-slate-300 bg-white px-2 py-1.5"
-                                    />
-                                    <AssigneeSelect
-                                      resetKey={`rchild-${child.id}`}
-                                      value={inlineChildForm.assignee}
-                                      onChange={(val) =>
-                                        setInlineChildForm((p) => ({ ...p, assignee: val }))
-                                      }
-                                      options={assigneeOptions}
-                                      className="py-1.5"
+                                      className="rounded border border-slate-300 bg-white px-2.5 py-1 sm:col-span-2"
                                     />
                                   </div>
                                   <div className="flex justify-end gap-1.5">
                                     <button
                                       type="button"
                                       onClick={() => setAddingChildParentId(null)}
-                                      className="rounded border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-700"
+                                      className="rounded border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-600"
                                     >
                                       취소
                                     </button>
                                     <button
                                       type="submit"
-                                      className="rounded bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700"
+                                      className="rounded bg-rose-600 px-3 py-1 font-bold text-white hover:bg-rose-700"
                                     >
-                                      R카드 등록
+                                      R카드 저장
                                     </button>
                                   </div>
                                 </form>
@@ -6138,99 +6531,87 @@ export default function App() {
                               {isAddingChildItemHere && (
                                 <form
                                   onSubmit={(e) => handleCreateInlineChecklistItem(e, child)}
-                                  className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 p-2 text-xs"
+                                  className="mt-2 flex flex-wrap items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 p-2 text-xs"
                                 >
-                                  <span className="font-bold text-emerald-800">
-                                    {child.card_no} 세부항목:
-                                  </span>
                                   <input
                                     type="text"
+                                    autoFocus
                                     value={inlineItemTitle}
                                     onChange={(e) => setInlineItemTitle(e.target.value)}
                                     placeholder="세부 작업 항목 입력"
-                                    className="min-w-[160px] flex-1 rounded border border-slate-300 bg-white px-2 py-1"
+                                    className="min-w-[160px] flex-1 rounded border border-slate-300 bg-white px-2.5 py-1"
                                   />
                                   <input
                                     type="text"
                                     value={inlineItemCaution}
                                     onChange={(e) => setInlineItemCaution(e.target.value)}
                                     placeholder="주의사항 (선택)"
-                                    className="min-w-[140px] flex-1 rounded border border-rose-200 bg-rose-50/50 px-2 py-1"
+                                    className="min-w-[120px] rounded border border-rose-200 bg-white px-2.5 py-1"
                                   />
                                   <button
                                     type="button"
                                     onClick={() => setAddingItemCardId(null)}
-                                    className="rounded border border-slate-300 bg-white px-2 py-1 font-semibold text-slate-700"
+                                    className="rounded border border-slate-300 bg-white px-2 py-1 font-semibold text-slate-600"
                                   >
                                     닫기
                                   </button>
                                   <button
                                     type="submit"
-                                    className="rounded bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-700"
+                                    className="rounded bg-emerald-600 px-2.5 py-1 font-bold text-white hover:bg-emerald-700"
                                   >
-                                    항목 추가
+                                    추가
                                   </button>
                                 </form>
                               )}
 
-                              {childExpanded && childRSubCards.length > 0 && (
-                                <div className="mt-2 space-y-1.5 border-l-2 border-indigo-300 pl-2.5">
-                                  {childRSubCards.map((rCard) => {
-                                    const rItems = checklists[rCard.id] || [];
-                                    const rDone = rItems.filter((i) => i.is_done).length;
-                                    const rPct = calcProgressPct(
-                                      rDone,
-                                      rItems.length,
-                                      rCard.status
-                                    );
-                                    const isRSelected = selectedCardIds.includes(rCard.id);
-                                    return (
-                                      <div
-                                        key={rCard.id}
-                                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-indigo-200/80 bg-white px-2.5 py-1.5 text-xs"
-                                      >
-                                        <div className="flex items-center gap-2">
-                                          <input
-                                            type="checkbox"
-                                            checked={isRSelected}
-                                            onChange={() => toggleSelectCard(rCard.id)}
-                                            className="h-3.5 w-3.5 cursor-pointer rounded border-slate-300"
-                                          />
-                                          <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
-                                            R카드
-                                          </span>
-                                          <span className="font-bold text-slate-900">
-                                            {rCard.card_no}
-                                          </span>
-                                          <span className="text-slate-600">
-                                            — {rCard.description}
-                                          </span>
-                                          <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-800">
-                                            {rPct}%
-                                          </span>
-                                        </div>
-                                        <select
-                                          value={rCard.status}
-                                          onChange={(e) => handleStatusChange(rCard, e.target.value)}
-                                          className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${getStatusBadgeStyle(
-                                            rCard.status
-                                          )}`}
-                                        >
-                                          {STATUS_OPTIONS.map((st) => (
-                                            <option key={st} value={st}>
-                                              {st}
-                                            </option>
-                                          ))}
-                                        </select>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
+                              {isChildDetailOpen && renderInlineDetailPanel(child)}
 
-                              {childExpanded && items.length > 0 && (
+                              {cExpanded && (
                                 <div className="mt-2 space-y-1.5">
-                                  {items.map((item) => renderChecklistRow(child, item))}
+                                  {topLevelChildItems.map((item) =>
+                                    renderChecklistRow(child, item, 0)
+                                  )}
+
+                                  {childRSubCards.length > 0 && (
+                                    <div className="mt-2 space-y-1 border-t border-slate-200 pt-2">
+                                      <div className="text-[11px] font-bold text-rose-800">
+                                        연계 R카드 ({childRSubCards.length}건)
+                                      </div>
+                                      {childRSubCards.map((rCard) => (
+                                        <div
+                                          key={rCard.id}
+                                          className="flex flex-wrap items-center justify-between gap-2 rounded border border-rose-200/80 bg-white px-2.5 py-1.5 text-xs"
+                                        >
+                                          <div className="min-w-0 flex-1">
+                                            <span className="mr-1.5 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
+                                              R카드
+                                            </span>
+                                            <span className="font-bold text-slate-800">
+                                              {rCard.card_no}
+                                            </span>
+                                            <span className="ml-2 text-slate-600">
+                                              {rCard.description}
+                                            </span>
+                                          </div>
+                                          <select
+                                            value={rCard.status}
+                                            onChange={(e) =>
+                                              handleStatusChange(rCard, e.target.value)
+                                            }
+                                            className={`rounded border px-2 py-0.5 text-[11px] font-bold ${getStatusBadgeStyle(
+                                              rCard.status
+                                            )}`}
+                                          >
+                                            {STATUS_OPTIONS.map((st) => (
+                                              <option key={st} value={st}>
+                                                {st}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </div>

@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
-import { supabase } from './lib/supabase';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { supabase } from './supabaseClient'; // 실제 Supabase 클라이언트 경로에 맞게 수정하세요.
 
 const DEFAULT_AIRCRAFTS = ['1호기', '2호기'];
 const STATUS_OPTIONS = [
@@ -11,44 +10,26 @@ const STATUS_OPTIONS = [
   'Card close 대기',
   'Close',
 ];
-const DEFAULT_ZONES = ['Center Tank', 'Pressure Deck', 'Wheel Well'];
+const HOLD_REASON_OPTIONS = ['자재 대기', '도면/엔지니어링', '장비/툴', '선행/간섭', '기타'];
+const DELAY_TAG_OPTIONS = ['없음', ...HOLD_REASON_OPTIONS];
+const DEFAULT_ZONES = ['Center Tank', 'Section 44', 'Section 45', 'Main Deck Cargo', 'Lower Lobe'];
+const DEFAULT_ASSIGNEES = ['김반장', '이작업자', '박작업자'];
 
-// 초기 기본 담당자 명단 (화면의 [담당자 관리]에서 추가/삭제 가능)
-const DEFAULT_ASSIGNEES = ['김철수', '이영희', '박민수', '정지훈', '현장작업자'];
+const MAX_LOCAL_BACKUPS = 10;
+const MAX_TRASH_ITEMS = 30;
 
-const HOLD_REASON_OPTIONS = [
-  '자재/패스너 대기',
-  '엔지니어링(NRC/EO)',
-  '장비/툴링',
-  '인력/작업순서',
-  '기타',
-];
-
-const DELAY_TAG_OPTIONS = [
-  '없음',
-  '자재/패스너 대기',
-  '엔지니어링(NRC/EO)',
-  '장비/툴링',
-  '인력/작업순서',
-  '기타',
-];
-
-const STORAGE_AIRCRAFT_KEY = 'p2f_sec44_aircraft_list_v1';
-const STORAGE_BACKUP_KEY = 'p2f_sec44_aircraft_backups_v1';
-const STORAGE_DELETED_TRASH_KEY = 'p2f_sec44_deleted_trash_v1';
-const STORAGE_ASSIGNEES_KEY = 'p2f_sec44_assignees_v1';
-const STORAGE_ZONES_KEY = 'p2f_sec44_zones_v1';
-const STORAGE_COMPACT_MODE_KEY = 'p2f_sec44_compact_mode_v1';
-const STORAGE_SUBCHECKLIST_PARENTS_KEY = 'p2f_sec44_subchecklist_parents_v1';
-const STORAGE_WAIT_DATES_KEY = 'p2f_sec44_wait_dates_map_v1';
-const GANTT_CHANNEL_NAME = 'p2f_sec44_gantt_sync_v1';
-const MAX_LOCAL_BACKUPS = 5;
-const MAX_TRASH_ITEMS = 10;
+const STORAGE_AIRCRAFT_KEY = 'p2f_sec44_45_aircrafts_v1';
+const STORAGE_ZONES_KEY = 'p2f_sec44_45_zones_v1';
+const STORAGE_ASSIGNEES_KEY = 'p2f_sec44_45_assignees_v1';
+const STORAGE_WAIT_DATES_KEY = 'p2f_sec44_45_wait_dates_v1';
+const STORAGE_SUBCHECKLIST_PARENTS_KEY = 'p2f_sec44_45_subchecklist_parents_v1';
+const STORAGE_BACKUP_KEY = 'p2f_sec44_45_backups_v1';
+const STORAGE_DELETED_TRASH_KEY = 'p2f_sec44_45_deleted_trash_v1';
 
 const EMPTY_NEW_CARD = {
   card_no: '',
   description: '',
-  zone: 'Center Tank',
+  zone: DEFAULT_ZONES[0],
   sta: '',
   bl: '',
   assignee: '',
@@ -57,279 +38,18 @@ const EMPTY_NEW_CARD = {
 const EMPTY_CHILD = {
   card_no: '',
   description: '',
-  zone: 'Center Tank',
+  zone: DEFAULT_ZONES[0],
   sta: '',
   bl: '',
   assignee: '',
 };
 
-function todayStr() {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function normalizeYmd(val) {
-  if (!val) return '';
-  const raw = String(val).trim();
-  const match = raw.match(/^(\d{4}-\d{2}-\d{2})/);
-  if (match) return match[1];
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) return '';
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}`;
-}
-
-function isSameCalendarDay(val, targetYmd) {
-  if (!val || !targetYmd) return false;
-  const raw = String(val).trim();
-  if (raw.startsWith(targetYmd)) return true;
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) return false;
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}` === targetYmd;
-}
-
-function shortDate(val) {
-  if (!val) return '';
-  const d = new Date(val);
-  if (Number.isNaN(d.getTime())) return String(val).slice(0, 10);
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${mm}.${dd}`;
-}
-
-function checkedDateTime(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso);
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const min = String(d.getMinutes()).padStart(2, '0');
-  return `${yyyy}.${mm}.${dd} ${hh}:${min}`;
-}
-
-function calcProgressPct(doneCount, totalCount, status) {
-  if (totalCount > 0) return Math.round((doneCount / totalCount) * 100);
-  if (status === 'Close' || status === 'Card close 대기') return 100;
-  if (status === '진행중') return 30;
-  return 0;
-}
-
-// PT, HFEC, NDT, NDI 키워드 자동 감지
-function hasNdtKeyword(text = '') {
-  const upper = String(text).toUpperCase();
-  return /\b(PT|HFEC|NDT|NDI)\b/.test(upper);
-}
-
-function isCdfCard(card) {
-  if (!card) return false;
-  const wbs = String(card.wbs || '').trim().toUpperCase();
-  const no = String(card.card_no || '').trim().toUpperCase();
-  return wbs === 'CDF' || wbs.startsWith('CDF:') || no.startsWith('CDF');
-}
-
-function getCdfBadgeLabel(card) {
-  if (!card) return 'CDF';
-  const wbs = String(card.wbs || '').trim();
-  if (wbs.toUpperCase().startsWith('CDF:')) {
-    return wbs.slice(4).trim() || card.card_no;
-  }
-  return card.card_no || 'CDF';
-}
-
-function parseChecklistTitle(rawTitle = '') {
-  const raw = String(rawTitle || '').trim();
-  const match = raw.match(/^\[?Opr\.?\s*([0-9A-Za-z-]+)\]?\s*(.*)$/i);
-  if (match) {
-    return {
-      oprNo: match[1],
-      body: (match[2] || '').trim() || raw,
-    };
-  }
-  return { oprNo: '', body: raw };
-}
-
-function getChecklistHighlightStyle(text = '') {
-  const upper = String(text || '').toUpperCase();
-  if (/\b(NDT|NDI|PT|HFEC)\b/.test(upper)) {
-    return {
-      rowClass: 'border-amber-200/90 bg-amber-50/45 hover:bg-amber-50/80',
-      badgeText: '검사',
-      badgeClass: 'bg-amber-100 text-amber-800 border border-amber-200',
-    };
-  }
-  if (/\b(HI-LOK|RIVET|BOLT|TORQUE)\b/.test(upper)) {
-    return {
-      rowClass: 'border-sky-200/80 bg-sky-50/35 hover:bg-sky-50/70',
-      badgeText: '체결',
-      badgeClass: 'bg-sky-100 text-sky-800 border border-sky-200',
-    };
-  }
-  if (/\b(TRIM|TRIMMING|PRIME|SEAL|FAY)\b/.test(upper)) {
-    return {
-      rowClass: 'border-emerald-200/80 bg-emerald-50/35 hover:bg-emerald-50/70',
-      badgeText: '가공/표면',
-      badgeClass: 'bg-emerald-100 text-emerald-800 border border-emerald-200',
-    };
-  }
-  return {
-    rowClass: 'border-slate-200/90 bg-white hover:bg-slate-50',
-    badgeText: '',
-    badgeClass: '',
-  };
-}
-
-function hasCardNdt(card, checklistsMap, childCards = []) {
-  if (!card) return false;
-  if (hasNdtKeyword(card.description)) return true;
-  const ownItems = checklistsMap?.[card.id] || [];
-  if (ownItems.some((it) => hasNdtKeyword(it.title) || hasNdtKeyword(it.caution))) {
-    return true;
-  }
-  if (childCards.length > 0) {
-    return childCards.some((kid) => hasCardNdt(kid, checklistsMap));
-  }
-  return false;
-}
-
-function getWorkStageLabel(doneCount, totalCount, status) {
-  const pct = calcProgressPct(doneCount, totalCount, status);
-  if (status === 'Close') {
-    return totalCount > 0
-      ? `완료(Close · 100% · ${doneCount}/${totalCount})`
-      : '완료(Close · 100%)';
-  }
-  if (status === 'Card close 대기') {
-    return totalCount > 0
-      ? `작업 완료 · Card close 대기 (${pct}% · ${doneCount}/${totalCount})`
-      : '작업 완료 · Card close 대기 (100%)';
-  }
-  if (status === 'Hold') return `보류(Hold · ${pct}%)`;
-  if (status === '대기') {
-    return totalCount > 0 ? `대기 (${pct}% · ${doneCount}/${totalCount})` : '대기 (0%)';
-  }
-  if (status === '작업착수전') {
-    return totalCount > 0
-      ? `작업착수전 (${pct}% · ${doneCount}/${totalCount})`
-      : '작업착수전 (0%)';
-  }
-  if (totalCount === 0) return `${status} (${pct}%)`;
-  if (pct === 0) return `초기 착수 (${pct}% · ${doneCount}/${totalCount})`;
-  if (pct < 40) return `초기 분해/점검 (${pct}% · ${doneCount}/${totalCount})`;
-  if (pct < 80) return `조립/체결 진행중 (${pct}% · ${doneCount}/${totalCount})`;
-  if (pct < 100) return `마무리/검사 직전 (${pct}% · ${doneCount}/${totalCount})`;
-  return `작업 완료 · Card close 대기 (100% · ${doneCount}/${totalCount})`;
-}
-
-function extractWaitDates(card, localWaitMap = {}) {
-  const set = new Set();
-  const addDate = (d) => {
-    const ymd = normalizeYmd(d);
-    if (ymd) set.add(ymd);
-  };
-
-  if (Array.isArray(card?.wait_dates)) {
-    card.wait_dates.forEach(addDate);
-  }
-  if (card?.id && Array.isArray(localWaitMap?.[card.id])) {
-    localWaitMap[card.id].forEach(addDate);
-  }
-  if (Array.isArray(card?.status_history)) {
-    for (const h of card.status_history) {
-      if (h?.status === '대기') {
-        addDate(h.date);
-        addDate(h.start);
-        if (Array.isArray(h.dates)) {
-          h.dates.forEach(addDate);
-        }
-      }
-    }
-  }
-
-  return Array.from(set).sort();
-}
-
-function hasActiveHoldRecord(card) {
-  if (!card) return false;
-  if (card.status === 'Hold') return true;
-  if (card.delay_start || card.hold_start || card.delay_end) return true;
-  if (card.delay_tag && card.delay_tag !== '없음') return true;
-  return false;
-}
-
-function getStatusDateSummary(card, waitDates = []) {
-  const parts = [];
-  if (card.actual_start) parts.push(`착수 ${shortDate(card.actual_start)}`);
-  if (waitDates.length > 0) {
-    const shown = waitDates.slice(0, 3).map(shortDate).join(',');
-    const extra = waitDates.length > 3 ? ` 외 ${waitDates.length - 3}` : '';
-    parts.push(`대기 ${waitDates.length}일(${shown}${extra})`);
-  }
-  if (card.status === 'Hold' && (card.delay_start || card.hold_start)) {
-    parts.push(`Hold ${shortDate(card.delay_start || card.hold_start)}~`);
-  } else if (hasActiveHoldRecord(card)) {
-    parts.push(
-      `지연 ${shortDate(card.delay_start || card.hold_start || card.delay_end)}${
-        card.delay_end && card.delay_end !== (card.delay_start || card.hold_start)
-          ? `~${shortDate(card.delay_end)}`
-          : ''
-      }`
-    );
-  }
-  if (card.close_date) parts.push(`종료 ${shortDate(card.close_date)}`);
-  return parts.join(' · ');
-}
-
-function getDelayPeriodSummary(delayStart, delayEnd, cardStatus) {
-  if (!delayStart && !delayEnd) return '미입력 / 초기화됨';
-  const s = delayStart || delayEnd;
-  const isHoldNow = cardStatus === 'Hold';
-  const e = isHoldNow ? todayStr() : delayEnd || todayStr();
-  const dayMs = 24 * 60 * 60 * 1000;
-  const sTs = new Date(`${s}T00:00:00`).getTime();
-  const eTs = new Date(`${e}T00:00:00`).getTime();
-  if (Number.isNaN(sTs) || Number.isNaN(eTs)) return '날짜 확인 필요';
-  if (eTs < sTs) return '종료일이 시작일보다 빠름';
-  const days = Math.round((eTs - sTs) / dayMs) + 1;
-  return `${days}일 (${isHoldNow || !delayEnd ? 'Hold 진행중' : '종료'})`;
-}
-
-function getStatusBadgeStyle(status) {
-  switch (status) {
-    case '작업착수전':
-      return 'border-slate-200 bg-slate-100 text-slate-600';
-    case '대기':
-      return 'border-amber-200 bg-amber-50 text-amber-800';
-    case '진행중':
-      return 'border-blue-200 bg-blue-50 text-blue-800';
-    case 'Hold':
-      return 'border-rose-300 bg-rose-100 text-rose-900';
-    case 'Card close 대기':
-      return 'border-violet-300 bg-violet-100 text-violet-900';
-    case 'Close':
-      return 'border-emerald-200 bg-emerald-100 text-emerald-800';
-    default:
-      return 'border-slate-300 bg-white text-slate-700';
-  }
-}
-
-function getCardStart(c) {
-  return c.actual_start || c.delay_start || c.hold_start || c.close_date || '';
-}
-
-function getCardEnd(c) {
-  return c.close_date || c.delay_end || c.delay_start || c.hold_start || c.actual_start || '';
-}
-
 function loadJson(key, fallback) {
   try {
-    const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : fallback;
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed ?? fallback;
   } catch {
     return fallback;
   }
@@ -337,773 +57,407 @@ function loadJson(key, fallback) {
 
 function saveJson(key, value) {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    window.localStorage.setItem(key, JSON.stringify(value));
   } catch {
-    // 무시
+    // 스토리지 용량 초과 등 무시
   }
+}
+
+function todayStr() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function normalizeYmd(val) {
+  if (!val) return '';
+  const str = String(val).trim();
+  const match = str.match(/(\d{4}-\d{2}-\d{2})/);
+  if (match) return match[1];
+  const dt = new Date(str);
+  if (Number.isNaN(dt.getTime())) return '';
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function shortDate(val) {
+  const ymd = normalizeYmd(val);
+  if (!ymd) return '';
+  return ymd.slice(5);
+}
+
+function checkedDateTime(isoStr) {
+  if (!isoStr) return '';
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return String(isoStr);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mm = String(dt.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${d} ${hh}:${mm}`;
+}
+
+function sortCardsByOrder(a, b) {
+  const oa = Number(a.sort_order) || 0;
+  const ob = Number(b.sort_order) || 0;
+  if (oa !== ob) return oa - ob;
+  return String(a.card_no || '').localeCompare(String(b.card_no || ''));
+}
+
+function isCdfCard(card) {
+  if (!card) return false;
+  const wbs = String(card.wbs || '');
+  const no = String(card.card_no || '');
+  return wbs.toUpperCase().startsWith('CDF') || /\bCDF\b/i.test(no) || /^CDF[-:]/i.test(no);
+}
+
+function getCdfBadgeLabel(card) {
+  if (!card) return '';
+  const no = String(card.card_no || '').trim();
+  return no.replace(/^CDF[-:]?\s*/i, '') || no;
+}
+
+function hasNdtKeyword(text) {
+  if (!text) return false;
+  return /\b(NDT|UT|MT|PT|RT|ET|NDI)\b|비파괴/i.test(String(text));
+}
+
+function hasCardNdt(card, checklistsMap, kids = []) {
+  if (!card) return false;
+  if (
+    hasNdtKeyword(card.card_no) ||
+    hasNdtKeyword(card.description) ||
+    hasNdtKeyword(card.note)
+  ) {
+    return true;
+  }
+  const own = checklistsMap?.[card.id] || [];
+  if (own.some((it) => hasNdtKeyword(it.title) || hasNdtKeyword(it.caution))) {
+    return true;
+  }
+  return kids.some((k) => hasCardNdt(k, checklistsMap, []));
+}
+
+function parseChecklistTitle(rawTitle = '') {
+  const str = String(rawTitle || '').trim();
+  const match = str.match(/^\[?Opr\.?\s*([A-Za-z0-9-]+)\]?\s*[·:-]?\s*(.*)$/i);
+  if (match) {
+    return {
+      oprNo: match[1],
+      body: (match[2] || '').trim() || str,
+    };
+  }
+  return { oprNo: '', body: str };
+}
+
+function getChecklistHighlightStyle(text = '') {
+  const s = String(text || '');
+  if (/실런트|sealant|도포/i.test(s)) {
+    return {
+      badgeText: '실런트',
+      badgeClass: 'bg-sky-100 text-sky-800',
+      rowClass: 'border-slate-200 bg-white',
+    };
+  }
+  if (/패스너|fastener|체결|토크|torque/i.test(s)) {
+    return {
+      badgeText: '패스너/체결',
+      badgeClass: 'bg-indigo-100 text-indigo-800',
+      rowClass: 'border-slate-200 bg-white',
+    };
+  }
+  return {
+    badgeText: '',
+    badgeClass: '',
+    rowClass: 'border-slate-200 bg-white',
+  };
+}
+
+function calcProgressPct(doneCount, totalCount, status) {
+  if (status === 'Close') return 100;
+  if (!totalCount || totalCount <= 0) {
+    if (status === 'Card close 대기') return 95;
+    if (status === '진행중' || status === 'Hold' || status === '대기') return 30;
+    return 0;
+  }
+  return Math.round((doneCount / totalCount) * 100);
+}
+
+function getWorkStageLabel(doneCount, totalCount, status) {
+  if (status === 'Close') return '공정 완료 (Close)';
+  if (status === 'Card close 대기') return '작업 완료 · Card close 대기';
+  if (status === 'Hold') return '일시 중지 (Hold)';
+  if (status === '대기') return '대기 중';
+  if (totalCount > 0) {
+    return `세부 공정 진행 (${doneCount}/${totalCount} 완료)`;
+  }
+  return status === '진행중' ? '작업 진행 중' : '착수 전';
+}
+
+function getStatusBadgeStyle(status) {
+  switch (status) {
+    case 'Close':
+      return 'border-emerald-300 bg-emerald-100 text-emerald-900';
+    case 'Card close 대기':
+      return 'border-violet-300 bg-violet-100 text-violet-900';
+    case 'Hold':
+      return 'border-rose-300 bg-rose-100 text-rose-900';
+    case '대기':
+      return 'border-amber-300 bg-amber-100 text-amber-900';
+    case '진행중':
+      return 'border-blue-300 bg-blue-100 text-blue-900';
+    default:
+      return 'border-slate-300 bg-slate-100 text-slate-700';
+  }
+}
+
+function addStatusHistory(card, nextStatus, meta = {}) {
+  const prevHistory = Array.isArray(card?.status_history) ? card.status_history : [];
+  const entry = {
+    status: nextStatus,
+    start: normalizeYmd(meta.date) || todayStr(),
+    end: normalizeYmd(meta.date) || todayStr(),
+    tag: meta.tag || '없음',
+    reason: (meta.reason || '').trim(),
+  };
+  return [...prevHistory, entry];
+}
+
+function stripHoldFromHistory(history) {
+  if (!Array.isArray(history)) return [];
+  return history.filter((h) => h?.status !== 'Hold');
+}
+
+function syncLastHoldInHistory(history, startYmd, endYmd, tag, reason) {
+  const list = Array.isArray(history) ? [...history] : [];
+  let idx = -1;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i]?.status === 'Hold') {
+      idx = i;
+      break;
+    }
+  }
+  const updatedEntry = {
+    ...(idx >= 0 ? list[idx] : { status: 'Hold' }),
+    status: 'Hold',
+    start: startYmd || endYmd || todayStr(),
+    end: endYmd || startYmd || todayStr(),
+    tag: tag || HOLD_REASON_OPTIONS[0],
+    reason: reason || '',
+  };
+  if (idx >= 0) {
+    list[idx] = updatedEntry;
+    return list;
+  }
+  return [...list, updatedEntry];
+}
+
+function getDelayPeriodSummary(startYmd, endYmd, status) {
+  const s = normalizeYmd(startYmd);
+  const e = normalizeYmd(endYmd);
+  if (!s && !e) return status === 'Hold' ? 'Hold 진행 중' : '기록 없음';
+  if (s && !e) return `${s} ~ 진행 중`;
+  if (!s && e) return `~ ${e}`;
+  return s === e ? s : `${s} ~ ${e}`;
+}
+
+function getDelayReasons(card) {
+  const hist = Array.isArray(card?.status_history) ? card.status_history : [];
+  return hist
+    .filter((h) => h?.status === 'Hold' && (h.reason || (h.tag && h.tag !== '없음')))
+    .map((h, idx) => ({
+      id: `${h.start || 'hold'}-${idx}`,
+      tag: h.tag || 'Hold',
+      reason: h.reason || h.tag || '지연 사유 기록',
+    }));
+}
+
+function getStatusDateSummary(card, waitDates = []) {
+  const parts = [];
+  if (card?.actual_start) parts.push(`착수 ${shortDate(card.actual_start)}`);
+  if (Array.isArray(waitDates) && waitDates.length > 0) {
+    parts.push(`대기 ${waitDates.length}일`);
+  }
+  if (card?.status === 'Hold' || card?.delay_start) {
+    parts.push(
+      `Hold ${getDelayPeriodSummary(
+        card.delay_start || card.hold_start,
+        card.delay_end,
+        card.status
+      )}`
+    );
+  }
+  if (card?.close_date) parts.push(`종료 ${shortDate(card.close_date)}`);
+  return parts.join(' · ');
+}
+
+function collectCardTree(allCards, rootIds) {
+  const idSet = new Set(rootIds);
+  let added = true;
+  while (added) {
+    added = false;
+    for (const c of allCards) {
+      if (c.parent_id && idSet.has(c.parent_id) && !idSet.has(c.id)) {
+        idSet.add(c.id);
+        added = true;
+      }
+    }
+  }
+  return allCards.filter((c) => idSet.has(c.id));
 }
 
 function splitBulkLine(line) {
   if (line.includes('\t')) {
-    return line.split('\t').map((v) => v.trim());
+    return line.split('\t').map((s) => s.trim());
   }
   if (line.includes('|')) {
-    return line.split('|').map((v) => v.trim());
+    return line.split('|').map((s) => s.trim());
   }
-  const matches = line.match(/(".*?"|[^",\s]+)(?=\s*,|\s*$)/g);
-  if (matches && matches.length > 1) {
-    return matches.map((v) => v.replace(/^"|"$/g, '').trim());
-  }
-  return line.split(',').map((v) => v.replace(/^"|"$/g, '').trim());
+  const matches = line.match(/(".*?"|[^",]+)(?=\s*,|\s*$)/g);
+  if (!matches) return [line.trim()];
+  return matches.map((s) => s.trim().replace(/^"|"$/g, ''));
 }
 
-// 작업카드 번호 기준 자연 정렬(숫자 자릿수 반영)
-function normalizeCardSortKey(cardNo = '') {
-  return String(cardNo || '')
-    .trim()
-    .replace(/^\d{3}-\d{2}-\d{2}-?/i, '')
-    .trim();
-}
-
-function sortCardsByOrder(a, b) {
-  const keyA = normalizeCardSortKey(a?.card_no);
-  const keyB = normalizeCardSortKey(b?.card_no);
-
-  const byKey = keyA.localeCompare(keyB, undefined, {
-    numeric: true,
-    sensitivity: 'base',
-  });
-  if (byKey !== 0) return byKey;
-
-  return String(a?.card_no || '').localeCompare(String(b?.card_no || ''), undefined, {
-    numeric: true,
-    sensitivity: 'base',
-  });
-}
-
-function collectCardTree(allCards, rootIds) {
-  const byParent = new Map();
-  for (const c of allCards) {
-    if (!c.parent_id) continue;
-    if (!byParent.has(c.parent_id)) byParent.set(c.parent_id, []);
-    byParent.get(c.parent_id).push(c);
-  }
-
-  const collected = new Map();
-  const visit = (card) => {
-    if (!card || collected.has(card.id)) return;
-    collected.set(card.id, card);
-    const kids = byParent.get(card.id) || [];
-    for (const kid of kids) {
-      visit(kid);
-    }
-  };
-
-  const idSet = new Set(rootIds);
-  for (const c of allCards) {
-    if (idSet.has(c.id)) visit(c);
-  }
-
-  return Array.from(collected.values());
-}
-
-function addStatusHistory(card, nextStatus, info = {}) {
-  const date = info.date || todayStr();
-  const list = Array.isArray(card.status_history) ? [...card.status_history] : [];
-
-  if (list.length > 0) {
-    const lastIdx = list.length - 1;
-    const last = list[lastIdx];
-    const effectiveEnd = !last.end || last.end < date ? date : last.end;
-    list[lastIdx] = { ...last, end: effectiveEnd };
-  } else if (card.actual_start && card.actual_start < date) {
-    list.push({
-      status: '진행중',
-      start: card.actual_start,
-      end: date,
-      tag: '없음',
-      reason: '',
-    });
-  }
-
-  if (nextStatus !== 'Close') {
-    list.push({
-      status: nextStatus,
-      start: date,
-      end: date,
-      date,
-      tag: nextStatus === 'Hold' ? info.tag || '기타' : '없음',
-      reason: (info.reason || '').trim(),
-    });
-  }
-
-  return list;
-}
-
-function syncLastHoldInHistory(historyList, nextStart, nextEnd, nextTag, nextReason) {
-  const list = Array.isArray(historyList) ? [...historyList] : [];
-  for (let i = list.length - 1; i >= 0; i -= 1) {
-    if (list[i]?.status === 'Hold') {
-      list[i] = {
-        ...list[i],
-        ...(nextStart ? { start: nextStart } : {}),
-        ...(nextEnd ? { end: nextEnd } : {}),
-        ...(nextTag ? { tag: nextTag } : {}),
-        ...(typeof nextReason === 'string' ? { reason: nextReason } : {}),
-      };
-      break;
-    }
-  }
-  return list;
-}
-
-function stripHoldFromHistory(historyList) {
-  const list = Array.isArray(historyList) ? historyList : [];
-  return list.filter((h) => h?.status !== 'Hold');
-}
-
-function getClosedBarSegments(card, startRaw, endRaw) {
-  const dayMs = 24 * 60 * 60 * 1000;
-  const sTs = new Date(`${startRaw}T00:00:00`).getTime();
-  const eTs = new Date(`${endRaw}T00:00:00`).getTime();
-  if (Number.isNaN(sTs) || Number.isNaN(eTs)) {
-    return [{ status: '진행중', widthPct: 100, label: '완료', reason: '' }];
-  }
-
-  const safeStart = Math.min(sTs, eTs);
-  const safeEnd = Math.max(sTs, eTs);
-  const span = Math.max(dayMs, safeEnd - safeStart + dayMs);
-
-  const history = Array.isArray(card.status_history) ? card.status_history : [];
-  const delays = history.filter((h) => h.status === 'Hold');
-
-  if (delays.length === 0) {
-    return [{ status: '진행중', widthPct: 100, label: '지연 없음', reason: '' }];
-  }
-
-  const issueParts = delays.map((d) => {
-    const dStart = new Date(`${d.start || startRaw}T00:00:00`).getTime();
-    const dEnd = new Date(`${d.end || d.start || endRaw}T00:00:00`).getTime();
-    const cStart = Math.max(safeStart, Number.isNaN(dStart) ? safeStart : dStart);
-    const cEnd = Math.min(safeEnd, Number.isNaN(dEnd) ? cStart : Math.max(cStart, dEnd));
-    const widthPct = Math.max(10, Math.min(40, ((cEnd - cStart + dayMs) / span) * 100));
-    return {
-      status: d.status,
-      widthPct,
-      label: `${d.status} (${shortDate(d.start)}${
-        d.end && d.end !== d.start ? `~${shortDate(d.end)}` : ''
-      })`,
-      tag: d.tag || '',
-      reason: d.reason || '',
-    };
-  });
-
-  const sumIssue = issueParts.reduce((acc, p) => acc + p.widthPct, 0);
-  const normalizedIssues =
-    sumIssue > 75
-      ? issueParts.map((p) => ({ ...p, widthPct: (p.widthPct / sumIssue) * 75 }))
-      : issueParts;
-
-  const workTotal = Math.max(25, 100 - normalizedIssues.reduce((acc, p) => acc + p.widthPct, 0));
-  const eachWork = workTotal / (normalizedIssues.length + 1);
-
-  const result = [];
-  normalizedIssues.forEach((item, idx) => {
-    result.push({
-      status: '진행중',
-      widthPct: eachWork,
-      label: idx === 0 ? '착수/진행' : '재개',
-      reason: '',
-    });
-    result.push(item);
-  });
-  result.push({ status: '진행중', widthPct: eachWork, label: '완료', reason: '' });
-
-  return result;
-}
-
-function getDelayReasons(card) {
-  if (!hasActiveHoldRecord(card)) return [];
-
-  const history = Array.isArray(card.status_history) ? card.status_history : [];
-  const items = history
-    .filter((h) => h.status === 'Hold')
-    .map((h, i) => ({
-      id: `${h.status}-${i}`,
-      status: h.status,
-      start: h.start || card.delay_start || card.hold_start || '',
-      end: h.end || card.delay_end || '',
-      tag: h.tag || card.delay_tag || '기타',
-      reason: h.reason || (card.delay_sub && card.delay_sub !== '해당없음' ? card.delay_sub : '사유 미기재'),
-    }));
-
-  if (items.length > 0) return items;
-
-  if (card.delay_tag && card.delay_tag !== '없음') {
-    return [
-      {
-        id: 'legacy',
-        status: 'Hold',
-        start: card.delay_start || card.hold_start || '',
-        end: card.delay_end || card.close_date || '',
-        tag: card.delay_tag,
-        reason: card.delay_sub && card.delay_sub !== '해당없음' ? card.delay_sub : '사유 미기재',
-      },
-    ];
-  }
-  return [];
-}
-
-function buildGanttModel(mainCards, childrenByParent, checklists, isExpanded) {
-  const rows = [];
-  for (const main of mainCards) {
-    const kids = childrenByParent[main.id] || [];
-    const expanded = isExpanded(main.id);
-    const groupCards = expanded ? [main] : [main, ...kids];
-
-    const starts = groupCards.map(getCardStart).filter(Boolean).sort();
-    const ends = groupCards.map(getCardEnd).filter(Boolean).sort();
-
-    const groupItems = [main, ...kids].flatMap((c) => checklists[c.id] || []);
-    const doneCount = groupItems.filter((i) => i.is_done).length;
-    const pct = calcProgressPct(doneCount, groupItems.length, main.status);
-
-    rows.push({
-      card: main,
-      isChild: false,
-      childCount: kids.length,
-      expanded,
-      startRaw: starts[0] || '',
-      endRaw: ends[ends.length - 1] || '',
-      pct,
-      status: main.status,
-      delays: getDelayReasons(main),
-    });
-
-    if (expanded && kids.length > 0) {
-      for (const child of kids) {
-        const cItems = checklists[child.id] || [];
-        const cDone = cItems.filter((i) => i.is_done).length;
-        rows.push({
-          card: child,
-          isChild: true,
-          childCount: 0,
-          expanded: false,
-          startRaw: getCardStart(child),
-          endRaw: getCardEnd(child),
-          pct: calcProgressPct(cDone, cItems.length, child.status),
-          status: child.status,
-          delays: getDelayReasons(child),
-        });
-      }
-    }
-  }
-
-  const dayMs = 24 * 60 * 60 * 1000;
-  const dated = rows.filter((r) => r.startRaw || r.endRaw);
-
-  if (dated.length === 0) {
-    return {
-      titleRange: '작업일 기록 시 날짜 막대 표시',
-      dayHeaders: [],
-      items: rows.slice(0, 30).map((r) => ({
-        ...r,
-        hasDates: false,
-        leftPct: 0,
-        widthPct: 0,
-        dateText: '날짜 미입력',
-        segments: [],
-      })),
-    };
-  }
-
-  const allTs = dated.flatMap((r) =>
-    [r.startRaw, r.endRaw]
-      .filter(Boolean)
-      .map((d) => new Date(`${d}T00:00:00`).getTime())
-      .filter((t) => !Number.isNaN(t))
-  );
-
-  const minTs = Math.min(...allTs);
-  const maxTs = Math.max(...allTs);
-  const totalSpan = Math.max(dayMs, maxTs - minTs + dayMs);
-
-  const dayCount = Math.min(62, Math.max(7, Math.round((maxTs - minTs) / dayMs) + 1));
-  const dayHeaders = Array.from({ length: dayCount }, (_, idx) => {
-    const d = new Date(minTs + idx * dayMs);
-    return {
-      key: `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`,
-      dayNum: d.getDate(),
-      md: shortDate(d),
-    };
-  });
-
-  const items = rows.map((r) => {
-    if (!r.startRaw && !r.endRaw) {
-      return {
-        ...r,
-        hasDates: false,
-        leftPct: 0,
-        widthPct: 0,
-        dateText: '날짜 미입력',
-        segments: [],
-      };
-    }
-
-    const s = r.startRaw || r.endRaw;
-    const e = r.endRaw || r.startRaw;
-    const sTs = new Date(`${s}T00:00:00`).getTime();
-    const eTs = new Date(`${e}T00:00:00`).getTime();
-    const safeStart = Math.min(sTs, eTs);
-    const safeEnd = Math.max(sTs, eTs);
-
-    const leftPct = Math.max(0, Math.min(94, ((safeStart - minTs) / totalSpan) * 100));
-    const widthPct = Math.max(
-      10,
-      Math.min(100 - leftPct, ((safeEnd - safeStart + dayMs) / totalSpan) * 100)
-    );
-    const dateText = s !== e ? `${shortDate(s)} ~ ${shortDate(e)}` : `${shortDate(s)}`;
-    const segments = r.status === 'Close' ? getClosedBarSegments(r.card, s, e) : [];
-
-    return {
-      ...r,
-      hasDates: true,
-      leftPct,
-      widthPct,
-      dateText,
-      segments,
-    };
-  });
-
-  const baseDate = new Date(minTs);
-  return {
-    titleRange: `${baseDate.getFullYear()}년 ${baseDate.getMonth() + 1}월 (${shortDate(
-      new Date(minTs)
-    )} ~ ${shortDate(new Date(maxTs))})`,
-    dayHeaders,
-    items,
-  };
-}
-
-function AssigneeSelect({ value, onChange, options, className = '', resetKey = '' }) {
-  const [isCustom, setIsCustom] = useState(false);
-  const hasLegacyOrCustomValue = Boolean(value && !options.includes(value));
-
-  useEffect(() => {
-    setIsCustom(false);
-  }, [resetKey]);
-
-  if (isCustom) {
-    return (
-      <div className="flex items-center gap-1">
-        <input
-          type="text"
-          autoFocus
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder="임시/예외 담당자 직접 입력"
-          className={`min-w-0 flex-1 rounded border border-slate-300 bg-white px-2 py-1 ${className}`}
-        />
-        <button
-          type="button"
-          onClick={() => setIsCustom(false)}
-          className="shrink-0 rounded border border-slate-300 bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-200"
-        >
-          목록
-        </button>
-      </div>
-    );
-  }
-
+function AssigneeSelect({ value, onChange, options, resetKey, className = '' }) {
+  const isCustom = Boolean(value && !options.includes(value));
   return (
     <select
-      value={value || ''}
+      key={resetKey}
+      value={isCustom ? '__CUSTOM__' : value || ''}
       onChange={(e) => {
-        const nextVal = e.target.value;
-        if (nextVal === '__CUSTOM__') {
-          setIsCustom(true);
-          onChange('');
+        const v = e.target.value;
+        if (v === '__CUSTOM__') {
+          const typed = window.prompt('담당자 이름을 입력하세요:', value || '');
+          if (typed !== null) onChange(typed.trim());
         } else {
-          onChange(nextVal);
+          onChange(v);
         }
       }}
-      className={`w-full rounded border border-slate-300 bg-white px-2 py-1 ${className}`}
+      className={`w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs ${className}`}
     >
-      <option value="">담당자 선택 (미지정)</option>
-      {hasLegacyOrCustomValue && <option value={value}>{value} (목록 외/기존)</option>}
+      <option value="">담당자 미지정</option>
+      {isCustom && <option value="__CUSTOM__">{value}</option>}
       {options.map((name) => (
         <option key={name} value={name}>
           {name}
         </option>
       ))}
-      <option value="__CUSTOM__">+ 직접 입력...</option>
+      <option value="__CUSTOM__">+ 직접입력</option>
     </select>
   );
 }
 
 function GanttPopoutWindow({ aircraftNo, cards, checklists, zoneOptions }) {
-  const [expandedIds, setExpandedIds] = useState({});
-  const [pickedId, setPickedId] = useState(null);
-  const [cardFilter, setCardFilter] = useState('전체');
-  const [statusFilter, setStatusFilter] = useState('전체');
-  const [zoneFilter, setZoneFilter] = useState('전체');
-
-  const toggleRow = useCallback((id) => {
-    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
-  }, []);
-
-  const isExpanded = useCallback((id) => !!expandedIds[id], [expandedIds]);
-
-  const selectableMainCards = useMemo(
-    () => cards.filter((c) => !c.parent_id).sort(sortCardsByOrder),
-    [cards]
-  );
-
-  const { mainCards, childrenByParent } = useMemo(() => {
-    const matchesCard = (c) => {
-      const okStatus = statusFilter === '전체' || c.status === statusFilter;
-      const okZone = zoneFilter === '전체' || c.zone === zoneFilter;
-      return okStatus && okZone;
-    };
-
-    const rawMains = selectableMainCards.filter((m) =>
-      cardFilter === '전체' ? true : m.id === cardFilter
-    );
-
-    const map = {};
-    for (const c of cards) {
-      if (c.parent_id && matchesCard(c)) {
-        if (!map[c.parent_id]) map[c.parent_id] = [];
-        map[c.parent_id].push(c);
-      }
-    }
-    for (const pid of Object.keys(map)) {
-      map[pid].sort(sortCardsByOrder);
-    }
-
-    const mains = rawMains.filter(
-      (m) => matchesCard(m) || (map[m.id] && map[m.id].length > 0)
-    );
-
-    return { mainCards: mains, childrenByParent: map };
-  }, [cards, selectableMainCards, cardFilter, statusFilter, zoneFilter]);
-
-  const gantt = useMemo(
-    () => buildGanttModel(mainCards, childrenByParent, checklists, isExpanded),
-    [mainCards, childrenByParent, checklists, isExpanded]
-  );
-
-  const pickedRow = useMemo(
-    () => gantt.items.find((it) => it.card.id === pickedId) || null,
-    [gantt.items, pickedId]
-  );
-
-  const hasActiveFilter =
-    cardFilter !== '전체' || statusFilter !== '전체' || zoneFilter !== '전체';
-
   return (
-    <div className="min-h-screen bg-[#191919] text-[#e6e6e4]">
-      <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-[#2f2f2f] bg-[#202020] px-4 py-3">
-        <div>
-          <div className="text-[11px] font-bold text-sky-400">
-            B777 P2F SEC 44–45 · GANTT WINDOW
-          </div>
-          <h1 className="text-base font-bold text-white">
-            {aircraftNo} 타임라인 간트차트{' '}
-            <span className="ml-2 text-xs font-normal text-neutral-400">
-              {gantt.titleRange} · 표시 {mainCards.length}건
-            </span>
-          </h1>
+    <div className="min-h-screen bg-slate-100 p-4 text-xs text-slate-900">
+      <div className="mx-auto max-w-6xl space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+          <h1 className="text-base font-bold">{aircraftNo} 간트차트 보기</h1>
+          <button
+            type="button"
+            onClick={() => window.close()}
+            className="rounded border border-slate-300 px-3 py-1 font-semibold text-slate-700 hover:bg-slate-100"
+          >
+            창 닫기
+          </button>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <select
-            value={cardFilter}
-            onChange={(e) => setCardFilter(e.target.value)}
-            className="max-w-[260px] rounded-lg border border-sky-500/60 bg-[#2a2a2a] px-2.5 py-1.5 font-semibold text-sky-200"
-          >
-            <option value="전체">작업카드: 전체 ({selectableMainCards.length}개)</option>
-            {selectableMainCards.map((mc) => (
-              <option key={mc.id} value={mc.id}>
-                {mc.card_no} — {mc.description}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="rounded-lg border border-[#3d3d3d] bg-[#2a2a2a] px-2.5 py-1.5 font-semibold text-white"
-          >
-            <option value="전체">상태: 전체</option>
-            {STATUS_OPTIONS.map((st) => (
-              <option key={st} value={st}>
-                상태: {st}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={zoneFilter}
-            onChange={(e) => setZoneFilter(e.target.value)}
-            className="rounded-lg border border-[#3d3d3d] bg-[#2a2a2a] px-2.5 py-1.5 font-semibold text-white"
-          >
-            {zoneOptions.map((z) => (
-              <option key={z} value={z}>
-                Zone: {z}
-              </option>
-            ))}
-          </select>
-
-          {hasActiveFilter && (
-            <button
-              type="button"
-              onClick={() => {
-                setCardFilter('전체');
-                setStatusFilter('전체');
-                setZoneFilter('전체');
-              }}
-              className="rounded-lg border border-[#444] bg-[#333] px-2.5 py-1.5 font-semibold text-neutral-200 hover:bg-[#3f3f3f]"
-            >
-              필터 초기화
-            </button>
-          )}
+        <div className="text-slate-500">
+          구역({Math.max(0, (zoneOptions || []).length - 1)}개) · 카드 {cards.length}건 · 세부항목{' '}
+          {Object.values(checklists || {}).reduce((acc, arr) => acc + (arr?.length || 0), 0)}건
         </div>
-      </header>
-
-      <main className="mx-auto max-w-7xl space-y-4 p-4">
-        <div className="overflow-x-auto rounded-xl border border-[#2f2f2f] bg-[#1e1e1e]">
-          <div className="min-w-[820px]">
-            <div className="grid grid-cols-12 border-b border-[#2f2f2f] bg-[#252525] px-3 py-2 text-[11px] font-semibold text-neutral-400">
-              <div className="col-span-4">작업카드</div>
-              <div className="col-span-2">날짜</div>
-              <div className="col-span-6 flex justify-between gap-1 overflow-x-auto">
-                {gantt.dayHeaders.map((h) => (
-                  <span key={h.key} className="w-5 shrink-0 text-center" title={h.md}>
-                    {h.dayNum}
-                  </span>
-                ))}
+        <div className="divide-y divide-slate-100">
+          {cards.map((c) => (
+            <div key={c.id} className="flex items-center justify-between py-2">
+              <div>
+                <span className="font-bold text-slate-900">{c.card_no}</span>{' '}
+                <span className="text-slate-700">{c.description}</span>
+              </div>
+              <div className="text-[11px] text-slate-500">
+                {c.status} · 착수 {c.actual_start || '-'} · 종료 {c.close_date || '-'}
               </div>
             </div>
-
-            <div className="divide-y divide-[#292929]">
-              {gantt.items.length === 0 ? (
-                <div className="p-8 text-center text-xs text-neutral-400">
-                  선택한 조건에 맞는 작업카드가 없습니다.
-                </div>
-              ) : (
-                gantt.items.map((row) => {
-                  const {
-                    card,
-                    isChild,
-                    childCount,
-                    expanded,
-                    hasDates,
-                    leftPct,
-                    widthPct,
-                    dateText,
-                    pct,
-                    status,
-                    segments,
-                  } = row;
-                  const showSegmented = status === 'Close' && segments.length > 0;
-
-                  return (
-                    <div
-                      key={card.id}
-                      onClick={() => setPickedId(card.id)}
-                      className={`grid cursor-pointer grid-cols-12 items-center gap-2 px-3 py-2 text-xs ${
-                        pickedId === card.id ? 'bg-[#2a3342]' : 'hover:bg-[#262626]'
-                      }`}
-                    >
-                      <div className={`col-span-4 min-w-0 ${isChild ? 'pl-5' : ''}`}>
-                        <div className="flex items-center gap-1.5">
-                          {!isChild && childCount > 0 && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleRow(card.id);
-                              }}
-                              className="rounded border border-[#3d3d3d] bg-[#2c2c2c] px-1.5 py-0.5 text-[10px] font-bold text-neutral-200"
-                            >
-                              {expanded ? '▼' : '▶'} {childCount}
-                            </button>
-                          )}
-                          {isChild && <span className="text-sky-400">└</span>}
-                          <span className="truncate font-bold text-white">{card.card_no}</span>
-                          {isCdfCard(card) && (
-                            <span className="rounded bg-rose-900/80 px-1.5 py-0.5 text-[10px] font-bold text-rose-200">
-                              CDF
-                            </span>
-                          )}
-                          <span className="rounded bg-[#2f2f2f] px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
-                            {pct}%
-                          </span>
-                        </div>
-                        <div className="truncate text-[11px] text-neutral-400">
-                          {card.description}
-                        </div>
-                      </div>
-
-                      <div className="col-span-2 text-[11px]">
-                        <div className="font-bold text-sky-200">{dateText}</div>
-                        <div className="text-[10px] text-neutral-400">
-                          {status} · {card.zone || '-'}
-                        </div>
-                      </div>
-
-                      <div className="col-span-6">
-                        <div className="relative h-6 w-full overflow-hidden rounded-md bg-[#2b2b2b]">
-                          {hasDates ? (
-                            <div
-                              style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                              className="absolute top-0.5 flex h-5 overflow-hidden rounded"
-                            >
-                              {showSegmented ? (
-                                segments.map((seg, idx) => {
-                                  const bg =
-                                    seg.status === 'Hold'
-                                      ? 'bg-amber-500 text-neutral-950'
-                                      : 'bg-emerald-600 text-white';
-                                  return (
-                                    <div
-                                      key={`${card.id}-seg-${idx}`}
-                                      style={{ width: `${seg.widthPct}%` }}
-                                      title={`${seg.label}${seg.reason ? ` · ${seg.reason}` : ''}`}
-                                      className={`flex h-full items-center justify-center truncate px-1 text-[10px] font-bold ${bg}`}
-                                    >
-                                      {idx === 0 ? `${dateText} · ${pct}%` : seg.status}
-                                    </div>
-                                  );
-                                })
-                              ) : (
-                                <div
-                                  className={`flex h-full w-full items-center justify-between px-2 text-[10px] font-bold text-white ${
-                                    status === 'Card close 대기' ? 'bg-violet-600' : 'bg-sky-600'
-                                  }`}
-                                >
-                                  <span className="truncate">{dateText}</span>
-                                  <span className="ml-1 shrink-0">{pct}%</span>
-                                </div>
-                              )}
-                            </div>
-                          ) : (
-                            <div className="flex h-full items-center px-2 text-[10px] text-neutral-500">
-                              날짜 미입력
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
+          ))}
         </div>
-
-        {pickedRow && (
-          <section className="rounded-xl border border-[#2f2f2f] bg-[#202020] p-4 text-xs">
-            <div className="font-bold text-white">
-              [{pickedRow.card.card_no}] {pickedRow.card.description} ({pickedRow.dateText})
-            </div>
-            {pickedRow.status === 'Close' ? (
-              <div className="mt-2 space-y-1.5">
-                <div className="font-bold text-amber-300">완료 후 지연 원인 요약</div>
-                {pickedRow.delays.length === 0 ? (
-                  <p className="text-neutral-400">지연/보류 사유 기록이 없습니다.</p>
-                ) : (
-                  pickedRow.delays.map((d) => (
-                    <div
-                      key={d.id}
-                      className="rounded-lg border border-[#333] bg-[#181818] px-3 py-2 text-neutral-200"
-                    >
-                      <span className="font-bold text-amber-400">
-                        [{d.status} · {d.tag}]
-                      </span>{' '}
-                      {d.reason}
-                    </div>
-                  ))
-                )}
-              </div>
-            ) : (
-              <p className="mt-1.5 text-neutral-400">
-                Close 완료 후 Hold 구간 색 분절 및 지연 원인이 표시됩니다.
-              </p>
-            )}
-          </section>
-        )}
-      </main>
+      </div>
     </div>
   );
 }
 
 export default function App() {
-  const params = useMemo(
-    () => new URLSearchParams(typeof window !== 'undefined' ? window.location.search : ''),
-    []
+  const isGanttWindow = useMemo(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get('view') === 'gantt';
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const [aircraftList, setAircraftList] = useState(() =>
+    loadJson(STORAGE_AIRCRAFT_KEY, DEFAULT_AIRCRAFTS)
   );
-  const isGanttWindow = params.get('view') === 'gantt';
-  const paramAircraft = params.get('aircraft');
-
-  const [aircraftList, setAircraftList] = useState(() => {
-    const list = loadJson(STORAGE_AIRCRAFT_KEY, DEFAULT_AIRCRAFTS);
-    return Array.isArray(list) && list.length > 0 ? list : DEFAULT_AIRCRAFTS;
-  });
-
-  const [savedZones, setSavedZones] = useState(() => {
-    const list = loadJson(STORAGE_ZONES_KEY, null);
-    return Array.isArray(list) && list.length > 0 ? list : DEFAULT_ZONES;
-  });
-  const [showZoneModal, setShowZoneModal] = useState(false);
-  const [newZoneInput, setNewZoneInput] = useState('');
-
-  const [savedAssignees, setSavedAssignees] = useState(() => {
-    const list = loadJson(STORAGE_ASSIGNEES_KEY, null);
-    return Array.isArray(list) ? list : DEFAULT_ASSIGNEES;
-  });
-  const [showAssigneeModal, setShowAssigneeModal] = useState(false);
-  const [newAssigneeInput, setNewAssigneeInput] = useState('');
-
-  const [backups, setBackups] = useState(() => {
-    const list = loadJson(STORAGE_BACKUP_KEY, []);
-    return Array.isArray(list) ? list : [];
-  });
-
-  const [deletedTrash, setDeletedTrash] = useState(() => {
-    const list = loadJson(STORAGE_DELETED_TRASH_KEY, []);
-    return Array.isArray(list) ? list : [];
-  });
-  const [showTrashModal, setShowTrashModal] = useState(false);
-  const [restoringId, setRestoringId] = useState(null);
-
   const [activeAircraft, setActiveAircraft] = useState(() => {
-    if (paramAircraft) return paramAircraft;
     const list = loadJson(STORAGE_AIRCRAFT_KEY, DEFAULT_AIRCRAFTS);
-    return Array.isArray(list) && list.length > 0 ? list[0] : '1호기';
+    return list[0] || DEFAULT_AIRCRAFTS[0];
   });
-  const [newAircraftName, setNewAircraftName] = useState('');
 
-  const [showAircraftMenu, setShowAircraftMenu] = useState(false);
-  const [showRenameAircraftBox, setShowRenameAircraftBox] = useState(false);
-  const [renameAircraftInput, setRenameAircraftInput] = useState('');
-  const [renamingAircraft, setRenamingAircraft] = useState(false);
+  const [savedZones, setSavedZones] = useState(() => loadJson(STORAGE_ZONES_KEY, DEFAULT_ZONES));
+  const [assigneeOptions, setAssigneeOptions] = useState(() =>
+    loadJson(STORAGE_ASSIGNEES_KEY, DEFAULT_ASSIGNEES)
+  );
 
-  const [cards, setCards] = useState([]);
-  const [checklists, setChecklists] = useState({});
+  // 대기일 목록을 로컬에 영구 저장(빈 배열 [] 포함하여 삭제 후 저장 시 되돌아오지 않게 보호)
   const [localWaitDatesMap, setLocalWaitDatesMap] = useState(() =>
     loadJson(STORAGE_WAIT_DATES_KEY, {})
   );
   const [subChecklistParentMap, setSubChecklistParentMap] = useState(() =>
     loadJson(STORAGE_SUBCHECKLIST_PARENTS_KEY, {})
   );
+  const [backups, setBackups] = useState(() => loadJson(STORAGE_BACKUP_KEY, []));
+  const [deletedTrash, setDeletedTrash] = useState(() =>
+    loadJson(STORAGE_DELETED_TRASH_KEY, [])
+  );
+
+  const [cards, setCards] = useState([]);
+  const [checklists, setChecklists] = useState({});
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [noticeMsg, setNoticeMsg] = useState('');
+
+  const [zoneFilter, setZoneFilter] = useState('전체');
+  const [statusFilter, setStatusFilter] = useState('전체');
+  const [onlyNdtFilter, setOnlyNdtFilter] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [isCompactView, setIsCompactView] = useState(false);
+
+  const [selectedCardIds, setSelectedCardIds] = useState([]);
+  const [expandedParentIds, setExpandedParentIds] = useState({});
+  const [expandedChildIds, setExpandedChildIds] = useState({});
   const [expandedChecklistParentIds, setExpandedChecklistParentIds] = useState({});
+  const [mobileOpenChecklistIds, setMobileOpenChecklistIds] = useState({});
+
+  const [openDetailCardId, setOpenDetailCardId] = useState(null);
+  const [mobileSheetCardId, setMobileSheetCardId] = useState(null);
+
+  const [showNewCardForm, setShowNewCardForm] = useState(false);
+  const [newCardForm, setNewCardForm] = useState(EMPTY_NEW_CARD);
+  const [creatingCard, setCreatingCard] = useState(false);
+
+  const [addingChildParentId, setAddingChildParentId] = useState(null);
+  const [inlineChildForm, setInlineChildForm] = useState(EMPTY_CHILD);
+
+  const [addingItemCardId, setAddingItemCardId] = useState(null);
+  const [inlineItemTitle, setInlineItemTitle] = useState('');
+  const [inlineItemCaution, setInlineItemCaution] = useState('');
+
   const [addingSubItemParentId, setAddingSubItemParentId] = useState(null);
   const [subItemTitleInput, setSubItemTitleInput] = useState('');
   const [subItemCautionInput, setSubItemCautionInput] = useState('');
-
-  const [mobileChecklistOpenMap, setMobileChecklistOpenMap] = useState({});
 
   const [inlineConfirmState, setInlineConfirmState] = useState({
     itemId: null,
@@ -1113,54 +467,25 @@ export default function App() {
   });
   const [togglingChecklist, setTogglingChecklist] = useState(false);
 
-  const [selectedCardIds, setSelectedCardIds] = useState([]);
+  const [editForm, setEditForm] = useState({
+    card_no: '',
+    description: '',
+    assignee: '',
+    zone: DEFAULT_ZONES[0],
+    sta: '',
+    bl: '',
+    actual_start: '',
+    close_date: '',
+    wait_dates: [],
+    new_wait_date: todayStr(),
+    delay_tag: '없음',
+    delay_sub: '해당없음',
+    delay_start: '',
+    delay_end: '',
+    next_ac_improve: false,
+    note: '',
+  });
 
-  const [isCompactView, setIsCompactView] = useState(() =>
-    loadJson(STORAGE_COMPACT_MODE_KEY, true)
-  );
-  const [onlyNdtFilter, setOnlyNdtFilter] = useState(false);
-
-  const [showCopyAircraftModal, setShowCopyAircraftModal] = useState(false);
-  const [targetCopyAircraft, setTargetCopyAircraft] = useState('');
-  const [copyingToAircraft, setCopyingToAircraft] = useState(false);
-
-  const [showToolsMenu, setShowToolsMenu] = useState(false);
-  const [openMainMenuCardId, setOpenMainMenuCardId] = useState(null);
-  const [openSubMenuCardId, setOpenSubMenuCardId] = useState(null);
-
-  const [showNewCardForm, setShowNewCardForm] = useState(false);
-  const [newCardForm, setNewCardForm] = useState(EMPTY_NEW_CARD);
-  const [creatingCard, setCreatingCard] = useState(false);
-
-  const [showCdfModal, setShowCdfModal] = useState(false);
-  const [cdfParentId, setCdfParentId] = useState('');
-  const [cdfNoInput, setCdfNoInput] = useState('');
-  const [cdfDescInput, setCdfDescInput] = useState('');
-  const [cdfAssigneeInput, setCdfAssigneeInput] = useState('');
-  const [creatingCdf, setCreatingCdf] = useState(false);
-
-  const [expandedParentIds, setExpandedParentIds] = useState({});
-  const [expandedChildIds, setExpandedChildIds] = useState({});
-
-  const [openDetailCardId, setOpenDetailCardId] = useState(null);
-  const [mobileSheetCardId, setMobileSheetCardId] = useState(null);
-
-  const [addingChildParentId, setAddingChildParentId] = useState(null);
-  const [inlineChildForm, setInlineChildForm] = useState(EMPTY_CHILD);
-
-  const [addingItemCardId, setAddingItemCardId] = useState(null);
-  const [inlineItemTitle, setInlineItemTitle] = useState('');
-  const [inlineItemCaution, setInlineItemCaution] = useState('');
-
-  const [zoneFilter, setZoneFilter] = useState('전체');
-  const [statusFilter, setStatusFilter] = useState('전체');
-  const [searchQuery, setSearchQuery] = useState('');
-
-  const [showQuickBulkModal, setShowQuickBulkModal] = useState(false);
-  const [quickBulkText, setQuickBulkText] = useState('');
-  const [quickBulkSubmitting, setQuickBulkSubmitting] = useState(false);
-
-  // 단일 상태 변경 확인 창 (적용일 / 대기일 목록 / Hold 사유 / Close 경고 통합)
   const [statusConfirmModal, setStatusConfirmModal] = useState({
     open: false,
     card: null,
@@ -1186,87 +511,224 @@ export default function App() {
     secondStepConfirmed: false,
   });
   const [deletingTarget, setDeletingTarget] = useState(false);
+  const [restoringId, setRestoringId] = useState(null);
 
-  const [editForm, setEditForm] = useState({
-    card_no: '',
-    description: '',
-    assignee: '',
-    zone: 'Center Tank',
-    sta: '',
-    bl: '',
-    actual_start: '',
-    close_date: '',
-    wait_dates: [],
-    new_wait_date: todayStr(),
-    delay_tag: '없음',
-    delay_sub: '해당없음',
-    delay_start: '',
-    delay_end: '',
-    next_ac_improve: false,
-    note: '',
-  });
-
-  const [loading, setLoading] = useState(true);
+  const [showAircraftMenu, setShowAircraftMenu] = useState(false);
+  const [showRenameAircraftBox, setShowRenameAircraftBox] = useState(false);
+  const [renameAircraftInput, setRenameAircraftInput] = useState('');
+  const [renamingAircraft, setRenamingAircraft] = useState(false);
+  const [newAircraftName, setNewAircraftName] = useState('');
   const [deletingAircraft, setDeletingAircraft] = useState(false);
-  const [errorMsg, setErrorMsg] = useState('');
-  const [noticeMsg, setNoticeMsg] = useState('');
 
-  const getCardWaitDates = useCallback(
-    (card) => extractWaitDates(card, localWaitDatesMap),
-    [localWaitDatesMap]
-  );
+  const [showToolsMenu, setShowToolsMenu] = useState(false);
+  const [showQuickBulkModal, setShowQuickBulkModal] = useState(false);
+  const [quickBulkText, setQuickBulkText] = useState('');
+  const [quickBulkSubmitting, setQuickBulkSubmitting] = useState(false);
 
-  const persistLocalWaitDates = useCallback((cardId, dates) => {
-    const cleanSorted = Array.from(
-      new Set((dates || []).map(normalizeYmd).filter(Boolean))
+  const [showCdfModal, setShowCdfModal] = useState(false);
+  const [cdfParentId, setCdfParentId] = useState('');
+  const [cdfNoInput, setCdfNoInput] = useState('');
+  const [cdfDescInput, setCdfDescInput] = useState('');
+  const [cdfAssigneeInput, setCdfAssigneeInput] = useState('');
+  const [creatingCdf, setCreatingCdf] = useState(false);
+
+  const [showZoneModal, setShowZoneModal] = useState(false);
+  const [newZoneInput, setNewZoneInput] = useState('');
+
+  const [showAssigneeModal, setShowAssigneeModal] = useState(false);
+  const [newAssigneeInput, setNewAssigneeInput] = useState('');
+
+  const [showTrashModal, setShowTrashModal] = useState(false);
+
+  const [showCopyAircraftModal, setShowCopyAircraftModal] = useState(false);
+  const [targetCopyAircraft, setTargetCopyAircraft] = useState('');
+  const [copyingToAircraft, setCopyingToAircraft] = useState(false);
+
+  const [openMainMenuCardId, setOpenMainMenuCardId] = useState(null);
+  const [openSubMenuCardId, setOpenSubMenuCardId] = useState(null);
+
+  const cardZoneOptions = useMemo(() => {
+    const fromCards = cards.map((c) => c.zone).filter(Boolean);
+    return Array.from(new Set([...savedZones, ...fromCards]));
+  }, [savedZones, cards]);
+
+  const filterZoneOptions = useMemo(() => ['전체', ...cardZoneOptions], [cardZoneOptions]);
+
+  // 바깥 클릭 시 드롭다운 메뉴 닫기
+  useEffect(() => {
+    const handleOutsideClick = (e) => {
+      if (!(e.target instanceof Element)) return;
+      if (e.target.closest('[data-dropdown-root="true"]')) return;
+      setShowAircraftMenu(false);
+      setShowToolsMenu(false);
+      setOpenMainMenuCardId(null);
+      setOpenSubMenuCardId(null);
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
+
+  // 대기일 저장: 빈 배열 []도 명시적으로 저장하여 삭제 후 재로딩/저장 시 되돌아오지 않게 함
+  const persistLocalWaitDates = useCallback((cardId, dateList) => {
+    const normalized = Array.from(
+      new Set((Array.isArray(dateList) ? dateList : []).map(normalizeYmd).filter(Boolean))
     ).sort();
+
     setLocalWaitDatesMap((prev) => {
-      const next = { ...prev };
-      if (cleanSorted.length > 0) {
-        next[cardId] = cleanSorted;
-      } else {
-        delete next[cardId];
-      }
+      const next = {
+        ...prev,
+        [cardId]: normalized,
+      };
       saveJson(STORAGE_WAIT_DATES_KEY, next);
       return next;
     });
-    return cleanSorted;
+
+    return normalized;
   }, []);
 
-  const resolveItemParentId = useCallback(
-    (item) => item?.parent_item_id || subChecklistParentMap[item?.id] || null,
-    [subChecklistParentMap]
+  const extractWaitDates = useCallback(
+    (card, waitMapOverride = null) => {
+      if (!card) return [];
+      const activeMap = waitMapOverride || localWaitDatesMap;
+      // 로컬 맵에 해당 카드 키가 명시적으로 존재하면(빈 배열 [] 포함) 그것을 최우선으로 사용
+      if (card.id && Object.prototype.hasOwnProperty.call(activeMap, card.id)) {
+        return Array.from(
+          new Set((activeMap[card.id] || []).map(normalizeYmd).filter(Boolean))
+        ).sort();
+      }
+      if (Array.isArray(card.wait_dates) && card.wait_dates.length > 0) {
+        return Array.from(new Set(card.wait_dates.map(normalizeYmd).filter(Boolean))).sort();
+      }
+      const hist = Array.isArray(card.status_history) ? card.status_history : [];
+      const fromHist = hist
+        .filter((h) => h?.status === '대기')
+        .map((h) => normalizeYmd(h.start || h.end))
+        .filter(Boolean);
+      return Array.from(new Set(fromHist)).sort();
+    },
+    [localWaitDatesMap]
+  );
+
+  const getCardWaitDates = useCallback(
+    (card) => extractWaitDates(card, localWaitDatesMap),
+    [extractWaitDates, localWaitDatesMap]
   );
 
   const getCardEffectiveItems = useCallback(
-    (cardId) => {
-      const raw = checklists[cardId] || [];
-      return raw.map((it) => ({
-        ...it,
-        parent_item_id: it.parent_item_id || subChecklistParentMap[it.id] || null,
-      }));
+    (cardId) => checklists[cardId] || [],
+    [checklists]
+  );
+
+  const resolveItemParentId = useCallback(
+    (item) => {
+      if (!item) return null;
+      return item.parent_item_id || subChecklistParentMap[item.id] || null;
     },
-    [checklists, subChecklistParentMap]
+    [subChecklistParentMap]
   );
 
-  const isMobileChecklistOpen = useCallback(
-    (cardId) => mobileChecklistOpenMap[cardId] !== false,
-    [mobileChecklistOpenMap]
+  const writeLog = useCallback(
+    async ({ cardId = null, cardNo = '', actionType = 'STATUS', detail = '', actor = '현장작업자' }) => {
+      try {
+        await supabase.from('activity_logs').insert([
+          {
+            aircraft_no: activeAircraft,
+            card_id: cardId,
+            card_no: cardNo,
+            action_type: actionType,
+            detail,
+            actor,
+          },
+        ]);
+      } catch {
+        // 로그 기록 실패가 핵심 작업 흐름을 막지 않도록 처리
+      }
+    },
+    [activeAircraft]
   );
 
-  const toggleMobileChecklistOpen = useCallback((cardId) => {
-    setMobileChecklistOpenMap((prev) => ({
-      ...prev,
-      [cardId]: prev[cardId] === false ? true : false,
-    }));
-  }, []);
-
-  const toggleCompactView = () => {
-    setIsCompactView((prev) => {
-      const next = !prev;
-      saveJson(STORAGE_COMPACT_MODE_KEY, next);
+  const pushDeletedSnapshot = useCallback((snapshot) => {
+    setDeletedTrash((prev) => {
+      const next = [snapshot, ...prev].slice(0, MAX_TRASH_ITEMS);
+      saveJson(STORAGE_DELETED_TRASH_KEY, next);
       return next;
     });
+  }, []);
+
+  const syncParentMainCardAutoStatus = useCallback(
+    async (parentId, checklistsMap, currentCardsList, nowIso = new Date().toISOString()) => {
+      if (!parentId) return '';
+      const parentCard = currentCardsList.find((c) => c.id === parentId);
+      if (!parentCard || parentCard.parent_id) return '';
+      if (parentCard.status === 'Close' || parentCard.status === 'Hold') return '';
+
+      const kids = currentCardsList.filter((c) => c.parent_id === parentId);
+      const groupCards = [parentCard, ...kids];
+      const allGroupItems = groupCards.flatMap((c) => checklistsMap?.[c.id] || []);
+
+      if (allGroupItems.length === 0) return '';
+      const allDone = allGroupItems.every((it) => !!it.is_done);
+
+      if (allDone && parentCard.status !== 'Card close 대기') {
+        const today = todayStr();
+        const nextHistory = addStatusHistory(parentCard, 'Card close 대기', {
+          date: today,
+          reason: '그룹 세부 체크리스트 100% 완료 자동 전환',
+        });
+        const payload = {
+          status: 'Card close 대기',
+          actual_start: parentCard.actual_start || today,
+          status_history: nextHistory,
+          updated_at: nowIso,
+        };
+        const { error } = await supabase.from('job_cards').update(payload).eq('id', parentCard.id);
+        if (!error) {
+          setCards((prev) =>
+            prev.map((c) => (c.id === parentCard.id ? { ...c, ...payload } : c))
+          );
+          return ` · 상위 '${parentCard.card_no}' → 'Card close 대기' 자동 전환`;
+        }
+      } else if (!allDone && parentCard.status === 'Card close 대기') {
+        const today = todayStr();
+        const nextHistory = addStatusHistory(parentCard, '진행중', {
+          date: today,
+          reason: '세부 체크리스트 미완료 항목 발생',
+        });
+        const payload = {
+          status: '진행중',
+          status_history: nextHistory,
+          updated_at: nowIso,
+        };
+        const { error } = await supabase.from('job_cards').update(payload).eq('id', parentCard.id);
+        if (!error) {
+          setCards((prev) =>
+            prev.map((c) => (c.id === parentCard.id ? { ...c, ...payload } : c))
+          );
+          return ` · 상위 '${parentCard.card_no}' → '진행중' 복귀`;
+        }
+      }
+
+      return '';
+    },
+    []
+  );
+
+  const toggleCompactView = () => setIsCompactView((prev) => !prev);
+
+  const isParentExpanded = (id) => !!expandedParentIds[id];
+  const toggleExpandParent = (id) =>
+    setExpandedParentIds((prev) => ({ ...prev, [id]: !prev[id] }));
+
+  const isChildExpanded = (id) => !!expandedChildIds[id];
+  const toggleExpandChild = (id) =>
+    setExpandedChildIds((prev) => ({ ...prev, [id]: !prev[id] }));
+
+  const isMobileChecklistOpen = (id) => !!mobileOpenChecklistIds[id];
+  const toggleMobileChecklistOpen = (id) =>
+    setMobileOpenChecklistIds((prev) => ({ ...prev, [id]: !prev[id] }));
+
+  const handleToggleDetailDrawer = (cardId) => {
+    setOpenDetailCardId((prev) => (prev === cardId ? null : cardId));
   };
 
   const handleCollapseAll = () => {
@@ -1276,740 +738,257 @@ export default function App() {
     setInlineConfirmState({ itemId: null, mode: 'complete', card: null, item: null });
     setOpenDetailCardId(null);
     setMobileSheetCardId(null);
-    setAddingChildParentId(null);
-    setAddingItemCardId(null);
-    setAddingSubItemParentId(null);
   };
 
-  useEffect(() => {
-    const hasOpenMenu =
-      showAircraftMenu ||
-      showToolsMenu ||
-      openMainMenuCardId !== null ||
-      openSubMenuCardId !== null;
-    if (!hasOpenMenu) return undefined;
-
-    const handleDocClick = (e) => {
-      if (e.target.closest('[data-dropdown-root="true"]')) return;
-      setShowAircraftMenu(false);
-      setShowRenameAircraftBox(false);
-      setShowToolsMenu(false);
-      setOpenMainMenuCardId(null);
-      setOpenSubMenuCardId(null);
-    };
-
-    document.addEventListener('mousedown', handleDocClick);
-    return () => document.removeEventListener('mousedown', handleDocClick);
-  }, [showAircraftMenu, showToolsMenu, openMainMenuCardId, openSubMenuCardId]);
-
-  const cardZoneOptions = useMemo(() => {
-    const fromCards = cards.map((c) => c.zone).filter(Boolean);
-    return Array.from(new Set([...savedZones, ...fromCards]));
-  }, [savedZones, cards]);
-
-  const filterZoneOptions = useMemo(
-    () => ['전체', ...cardZoneOptions],
-    [cardZoneOptions]
-  );
-
-  const handleAddZone = (e) => {
-    e.preventDefault();
-    const zoneName = newZoneInput.trim();
-    if (!zoneName) return;
-    if (cardZoneOptions.includes(zoneName)) {
-      setErrorMsg(`'${zoneName}' 구역은 이미 목록에 있습니다.`);
-      return;
-    }
-    const next = [...savedZones, zoneName];
-    setSavedZones(next);
-    saveJson(STORAGE_ZONES_KEY, next);
-    setNewCardForm((prev) => ({ ...prev, zone: zoneName }));
-    setInlineChildForm((prev) => ({ ...prev, zone: zoneName }));
-    setEditForm((prev) => ({ ...prev, zone: zoneName }));
-    setNewZoneInput('');
-    setErrorMsg('');
-    setNoticeMsg(`구역 '${zoneName}'이(가) 추가되었습니다.`);
-  };
-
-  const assigneeOptions = useMemo(
-    () => [...savedAssignees].sort((a, b) => a.localeCompare(b, 'ko')),
-    [savedAssignees]
-  );
-
-  const handleAddAssignee = (e) => {
-    e.preventDefault();
-    const name = newAssigneeInput.trim();
-    if (!name) return;
-    if (savedAssignees.includes(name)) {
-      setErrorMsg(`'${name}' 담당자는 이미 목록에 있습니다.`);
-      return;
-    }
-    const next = [...savedAssignees, name];
-    setSavedAssignees(next);
-    saveJson(STORAGE_ASSIGNEES_KEY, next);
-    setNewAssigneeInput('');
-    setErrorMsg('');
-    setNoticeMsg(`담당자 '${name}'이(가) 목록에 추가되었습니다.`);
-  };
-
-  const handleDeleteAssignee = (targetName) => {
-    const next = savedAssignees.filter((name) => name !== targetName);
-    setSavedAssignees(next);
-    saveJson(STORAGE_ASSIGNEES_KEY, next);
-    setNoticeMsg(
-      `'${targetName}' 담당자가 목록에서 삭제되었습니다. (기존 카드의 담당자 이력은 그대로 유지됩니다)`
-    );
-  };
-
-  useEffect(() => {
-    if (typeof BroadcastChannel === 'undefined') return undefined;
-    const channel = new BroadcastChannel(GANTT_CHANNEL_NAME);
-
-    if (isGanttWindow) {
-      channel.onmessage = (e) => {
-        const msg = e.data;
-        if (!msg || msg.aircraftNo !== activeAircraft) return;
-        if (Array.isArray(msg.cards)) setCards(msg.cards);
-        if (msg.checklists) setChecklists(msg.checklists);
-      };
-      channel.postMessage({ type: 'REQUEST_SYNC', aircraftNo: activeAircraft });
-    } else {
-      channel.onmessage = (e) => {
-        const msg = e.data;
-        if (msg?.type === 'REQUEST_SYNC' && msg.aircraftNo === activeAircraft) {
-          channel.postMessage({
-            type: 'SYNC_DATA',
-            aircraftNo: activeAircraft,
-            cards,
-            checklists,
-          });
-        }
-      };
-      channel.postMessage({
-        type: 'SYNC_DATA',
-        aircraftNo: activeAircraft,
-        cards,
-        checklists,
-      });
-    }
-
-    return () => channel.close();
-  }, [isGanttWindow, activeAircraft, cards, checklists]);
-
-  const openGanttPopup = () => {
-    const url = `${window.location.pathname}?view=gantt&aircraft=${encodeURIComponent(
-      activeAircraft
-    )}`;
-    const win = window.open(
-      url,
-      `gantt_${activeAircraft}`,
-      'width=1280,height=800,menubar=no,toolbar=no,location=no,status=no'
-    );
-    if (!win) {
-      setErrorMsg('브라우저에서 팝업 차단이 되어 있을 수 있습니다. 팝업 허용 후 다시 눌러주세요.');
-    }
-  };
-
-  const handleExportDailyReportExcel = () => {
-    const datePrefix = todayStr();
-    const fileName = `${datePrefix}_${activeAircraft}_일일업무보고서.xlsx`;
-
-    const cardById = new Map(cards.map((c) => [c.id, c]));
-    const todayActivityRows = [];
-    const holdCdfRows = [];
-
-    let todayDoneCheckCount = 0;
-    let todayStartedCardCount = 0;
-    let todayClosedCardCount = 0;
-    let todayCloseWaitCardCount = 0;
-
-    for (const c of cards) {
-      const items = getCardEffectiveItems(c.id);
-      const doneCount = items.filter((it) => it.is_done).length;
-      const pct = calcProgressPct(doneCount, items.length, c.status);
-      const parentCard = c.parent_id ? cardById.get(c.parent_id) : null;
-      const cardTypeLabel = isCdfCard(c)
-        ? 'CDF'
-        : parentCard && isCdfCard(parentCard)
-        ? 'R카드'
-        : c.parent_id
-        ? '하위'
-        : '마스터';
-
-      const todayCheckedItems = items.filter(
-        (it) => it.is_done && isSameCalendarDay(it.completed_at, datePrefix)
-      );
-      todayDoneCheckCount += todayCheckedItems.length;
-
-      const isStartedToday = isSameCalendarDay(c.actual_start, datePrefix);
-      const isClosedToday = isSameCalendarDay(c.close_date, datePrefix);
-      const isHoldToday =
-        c.status === 'Hold' && isSameCalendarDay(c.delay_start || c.hold_start, datePrefix);
-      const isUpdatedToday = isSameCalendarDay(c.updated_at, datePrefix);
-
-      if (isStartedToday) todayStartedCardCount += 1;
-      if (isClosedToday) todayClosedCardCount += 1;
-      if (c.status === 'Card close 대기' && isUpdatedToday) todayCloseWaitCardCount += 1;
-
-      if (todayCheckedItems.length > 0) {
-        for (const it of todayCheckedItems) {
-          const { oprNo, body } = parseChecklistTitle(it.title);
-          const worker = it.completed_by || c.assignee || '';
-          const isNdt = hasNdtKeyword(`${it.title} ${it.caution || ''} ${c.description}`);
-          const noteParts = [`완료일: ${shortDate(it.completed_at)}`];
-          if (it.parent_item_id) noteParts.push('하위 체크리스트');
-          if (isNdt) noteParts.push('⚠️ NDT 대상');
-          if (it.caution) noteParts.push(`주의: ${it.caution}`);
-          if (c.note) noteParts.push(c.note.replace(/\n+/g, ' / '));
-
-          todayActivityRows.push({
-            보고일: datePrefix,
-            호기: activeAircraft,
-            구분: cardTypeLabel,
-            카드번호: c.card_no,
-            상위카드: parentCard ? parentCard.card_no : '-',
-            Zone: c.zone || '',
-            'STA / BL': [c.sta, c.bl].filter(Boolean).join(' / '),
-            공정: oprNo ? `Opr ${oprNo} ${body}` : it.title,
-            현재상태: c.status,
-            '공정률(%)': pct,
-            담당자: worker,
-            '당일 실적 / 변동 내용': `${it.title} 완료`,
-            '익일 계획 / 후속조치':
-              c.status === 'Hold'
-                ? `Hold 해제 대기 (${c.delay_tag || '기타'})`
-                : c.status === 'Card close 대기'
-                ? 'Card close 서류 정리 및 종결 확인'
-                : '후속 공정 진행',
-            비고: noteParts.join(' | '),
-          });
-        }
-      } else if (isStartedToday || isClosedToday || isHoldToday || isUpdatedToday) {
-        const isNdt = hasNdtKeyword(c.description);
-        const changeSummary = isClosedToday
-          ? '작업카드 Close 완료'
-          : isHoldToday
-          ? `Hold 전환 (${c.delay_tag || '기타'})`
-          : c.status === 'Card close 대기'
-          ? '작업 완료 · Card close 대기 전환'
-          : isStartedToday
-          ? `작업 착수 — ${c.description}`
-          : `상태/내용 갱신 (${c.status}) — ${c.description}`;
-
-        todayActivityRows.push({
-          보고일: datePrefix,
-          호기: activeAircraft,
-          구분: cardTypeLabel,
-          카드번호: c.card_no,
-          상위카드: parentCard ? parentCard.card_no : '-',
-          Zone: c.zone || '',
-          'STA / BL': [c.sta, c.bl].filter(Boolean).join(' / '),
-          공정: '-',
-          현재상태: c.status,
-          '공정률(%)': pct,
-          담당자: c.assignee || '',
-          '당일 실적 / 변동 내용': changeSummary,
-          '익일 계획 / 후속조치':
-            c.status === 'Hold'
-              ? `Hold 해제 대기 (${c.delay_tag || '기타'})`
-              : c.status === 'Card close 대기'
-              ? 'Op. 970 및 Card close 서류 마감'
-              : '후속 작업 진행',
-          비고: [isNdt ? '⚠️ NDT 대상' : '', c.note ? c.note.replace(/\n+/g, ' / ') : '']
-            .filter(Boolean)
-            .join(' | '),
-        });
-      }
-
-      const delays = getDelayReasons(c);
-      if (isCdfCard(c) || c.status === 'Hold' || delays.length > 0) {
-        const startVal = c.delay_start || c.hold_start || c.actual_start || datePrefix;
-        const endVal = c.status === 'Hold' ? '' : c.delay_end || c.close_date || '';
-        const elapsedDays = (() => {
-          const dayMs = 24 * 60 * 60 * 1000;
-          const sTs = new Date(`${startVal}T00:00:00`).getTime();
-          const eTs = new Date(`${endVal || datePrefix}T00:00:00`).getTime();
-          if (Number.isNaN(sTs) || Number.isNaN(eTs) || eTs < sTs) return '';
-          return Math.round((eTs - sTs) / dayMs) + 1;
-        })();
-
-        holdCdfRows.push({
-          구분: isCdfCard(c) ? 'CDF' : 'Hold',
-          'CDF / 이슈번호': isCdfCard(c) ? getCdfBadgeLabel(c) : c.card_no,
-          호기: activeAircraft,
-          '원본 카드번호': parentCard ? parentCard.card_no : c.card_no,
-          발생일: startVal,
-          '종결/해제일': endVal,
-          '경과일(일)': elapsedDays,
-          '원인 분류':
-            c.delay_tag && c.delay_tag !== '없음'
-              ? c.delay_tag
-              : isCdfCard(c)
-              ? '엔지니어링(NRC/EO)'
-              : '기타',
-          담당자: c.assignee || '',
-          '추적 상태': c.status,
-          '조치 내역 / 비고':
-            delays.map((d) => `[${d.tag}] ${d.reason}`).join(' / ') ||
-            c.description ||
-            '',
-        });
-      }
-    }
-
-    const totalCards = cards.length;
-    const preStartCount = cards.filter((c) => c.status === '작업착수전').length;
-    const waitingCount = cards.filter((c) => c.status === '대기').length;
-    const inProgressCount = cards.filter((c) => c.status === '진행중').length;
-    const holdCount = cards.filter((c) => c.status === 'Hold').length;
-    const closeWaitCount = cards.filter((c) => c.status === 'Card close 대기').length;
-    const closedCount = cards.filter((c) => c.status === 'Close').length;
-
-    const summaryRows = [
-      { 구분: '기본정보', 항목: '보고일자', 값: datePrefix },
-      { 구분: '기본정보', 항목: '대상 호기', 값: activeAircraft },
-      { 구분: '전체현황', 항목: '전체 작업카드 (마스터·하위·CDF 포함)', 값: totalCards },
-      { 구분: '전체현황', 항목: '작업착수전 카드', 값: preStartCount },
-      { 구분: '전체현황', 항목: '대기 카드', 값: waitingCount },
-      { 구분: '전체현황', 항목: '진행중 카드', 값: inProgressCount },
-      { 구분: '전체현황', 항목: 'Hold (보류) 카드', 값: holdCount },
-      { 구분: '전체현황', 항목: 'Card close 대기 카드', 값: closeWaitCount },
-      { 구분: '전체현황', 항목: 'Close (종결) 카드', 값: closedCount },
-      { 구분: '당일실적', 항목: '당일 체크 완료 공정 수', 값: todayDoneCheckCount },
-      { 구분: '당일실적', 항목: '당일 신규 착수 카드 수', 값: todayStartedCardCount },
-      { 구분: '당일실적', 항목: '당일 Card close 대기 전환', 값: todayCloseWaitCardCount },
-      { 구분: '당일실적', 항목: '당일 Close 종결 카드 수', 값: todayClosedCardCount },
-      { 구분: '이슈추적', 항목: 'Hold / CDF 추적 대상 건수', 값: holdCdfRows.length },
-    ];
-
-    const wb = XLSX.utils.book_new();
-
-    const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
-    wsSummary['!cols'] = [{ wch: 14 }, { wch: 32 }, { wch: 18 }];
-    XLSX.utils.book_append_sheet(wb, wsSummary, '일일요약');
-
-    const wsToday = XLSX.utils.json_to_sheet(
-      todayActivityRows.length > 0
-        ? todayActivityRows
-        : [
-            {
-              보고일: datePrefix,
-              호기: activeAircraft,
-              구분: '-',
-              카드번호: '-',
-              상위카드: '-',
-              Zone: '',
-              'STA / BL': '',
-              공정: '-',
-              현재상태: '-',
-              '공정률(%)': 0,
-              담당자: '',
-              '당일 실적 / 변동 내용': '당일 기록된 신규 체크/상태 변동 내역 없음',
-              '익일 계획 / 후속조치': '',
-              비고: '',
-            },
-          ]
-    );
-    wsToday['!cols'] = [
-      { wch: 12 },
-      { wch: 8 },
-      { wch: 8 },
-      { wch: 22 },
-      { wch: 22 },
-      { wch: 14 },
-      { wch: 14 },
-      { wch: 24 },
-      { wch: 14 },
-      { wch: 10 },
-      { wch: 11 },
-      { wch: 34 },
-      { wch: 28 },
-      { wch: 24 },
-    ];
-    XLSX.utils.book_append_sheet(wb, wsToday, '당일_실적_변동');
-
-    const wsHold = XLSX.utils.json_to_sheet(
-      holdCdfRows.length > 0
-        ? holdCdfRows
-        : [
-            {
-              구분: '',
-              'CDF / 이슈번호': '',
-              호기: activeAircraft,
-              '원본 카드번호': '',
-              발생일: '',
-              '종결/해제일': '',
-              '경과일(일)': '',
-              '원인 분류': '',
-              담당자: '',
-              '추적 상태': '',
-              '조치 내역 / 비고': '미결 Hold / CDF 없음',
-            },
-          ]
-    );
-    wsHold['!cols'] = [
-      { wch: 8 },
-      { wch: 16 },
-      { wch: 8 },
-      { wch: 24 },
-      { wch: 12 },
-      { wch: 12 },
-      { wch: 10 },
-      { wch: 20 },
-      { wch: 12 },
-      { wch: 14 },
-      { wch: 34 },
-    ];
-    XLSX.utils.book_append_sheet(wb, wsHold, 'Hold_CDF_추적');
-
-    XLSX.writeFile(wb, fileName);
-    setNoticeMsg(
-      `'${fileName}' 저장 완료 (당일 실적/변동 ${todayActivityRows.length}건 · Hold/CDF ${holdCdfRows.length}건)`
-    );
-  };
-
-  const toggleExpandParent = useCallback((id) => {
-    setExpandedParentIds((prev) => ({ ...prev, [id]: !prev[id] }));
-  }, []);
-
-  const isParentExpanded = useCallback(
-    (id) => !!expandedParentIds[id],
-    [expandedParentIds]
-  );
-
-  const toggleExpandChild = useCallback((id) => {
-    setExpandedChildIds((prev) => ({ ...prev, [id]: !prev[id] }));
-  }, []);
-
-  const isChildExpanded = useCallback(
-    (id) => !!expandedChildIds[id],
-    [expandedChildIds]
-  );
-
-  const handleToggleDetailDrawer = (cardId) => {
-    setOpenDetailCardId((prev) => (prev === cardId ? null : cardId));
-  };
-
-  const toggleSelectCard = useCallback((cardId) => {
+  const toggleSelectCard = (cardId) => {
     setSelectedCardIds((prev) =>
       prev.includes(cardId) ? prev.filter((id) => id !== cardId) : [...prev, cardId]
     );
-  }, []);
-
-  const openCopyToAircraftModal = () => {
-    if (selectedCardIds.length === 0) return;
-    const otherAircrafts = aircraftList.filter((ac) => ac !== activeAircraft);
-    if (otherAircrafts.length === 0) {
-      setErrorMsg('넘길 대상 호기가 없습니다. 상단 호기 관리에서 먼저 호기를 추가해 주세요.');
-      return;
-    }
-    setTargetCopyAircraft(otherAircrafts[0]);
-    setErrorMsg('');
-    setShowCopyAircraftModal(true);
   };
 
-  const writeLog = useCallback(
-    async ({ cardId = null, cardNo, actionType, detail, actor = '현장작업자' }) => {
-      const { error } = await supabase.from('activity_logs').insert([
-        {
-          aircraft_no: activeAircraft,
-          card_id: cardId,
-          card_no: cardNo,
-          action_type: actionType,
-          detail,
-          actor,
-        },
-      ]);
-      if (error) {
-        console.warn('activity_logs 기록 실패:', error.message);
-      }
-    },
-    [activeAircraft]
-  );
-
-  const syncParentMainCardAutoStatus = async (
-    parentId,
-    nextChecklistsMap,
-    nextCardsList,
-    nowIso
-  ) => {
-    const parentCard = nextCardsList.find((c) => c.id === parentId);
-    if (!parentCard) return '';
-
-    const kids = nextCardsList.filter((c) => c.parent_id === parentId);
-    const groupCards = [parentCard, ...kids];
-    const allGroupItems = groupCards.flatMap((c) => nextChecklistsMap[c.id] || []);
-    const allItemsDone =
-      allGroupItems.length > 0 && allGroupItems.every((it) => Boolean(it.is_done));
-    const allKidsFinished =
-      kids.length === 0 ||
-      kids.every((k) => k.status === 'Card close 대기' || k.status === 'Close');
-
-    const isGroupWorkCompleted =
-      allGroupItems.length > 0 ? allItemsDone : kids.length > 0 && allKidsFinished;
-
-    const today = todayStr();
-
-    if (
-      isGroupWorkCompleted &&
-      (parentCard.status === '작업착수전' ||
-        parentCard.status === '대기' ||
-        parentCard.status === '진행중')
-    ) {
-      const nextHistory = addStatusHistory(parentCard, 'Card close 대기', {
-        date: today,
-        reason: '하위 포함 전체 작업 완료 → Card close 대기 자동 전환',
-      });
-      const payload = {
-        status: 'Card close 대기',
-        actual_start: parentCard.actual_start || today,
-        status_history: nextHistory,
-        updated_at: nowIso,
-      };
-      const { error } = await supabase
-        .from('job_cards')
-        .update(payload)
-        .eq('id', parentCard.id);
-
-      if (!error) {
-        setCards((prev) =>
-          prev.map((c) => (c.id === parentCard.id ? { ...c, ...payload } : c))
-        );
-        await writeLog({
-          cardId: parentCard.id,
-          cardNo: parentCard.card_no,
-          actionType: 'STATUS',
-          detail: `전체 공정 100% 완료 → 메인 카드 'Card close 대기' 자동 전환`,
-          actor: parentCard.assignee || '현장작업자',
-        });
-        return ` · 상위 메인 카드 [${parentCard.card_no}]도 'Card close 대기'로 자동 전환되었습니다!`;
-      }
-    } else if (!isGroupWorkCompleted && parentCard.status === 'Card close 대기') {
-      const nextHistory = addStatusHistory(parentCard, '진행중', {
-        date: today,
-        reason: '하위 또는 세부 체크리스트 미완료 발생',
-      });
-      const payload = {
-        status: '진행중',
-        status_history: nextHistory,
-        updated_at: nowIso,
-      };
-      const { error } = await supabase
-        .from('job_cards')
-        .update(payload)
-        .eq('id', parentCard.id);
-
-      if (!error) {
-        setCards((prev) =>
-          prev.map((c) => (c.id === parentCard.id ? { ...c, ...payload } : c))
-        );
-        return ` · 상위 메인 카드 [${parentCard.card_no}]가 '진행중'으로 되돌아갔습니다.`;
-      }
+  const openGanttPopup = () => {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('view', 'gantt');
+      window.open(url.toString(), '_blank', 'noopener,noreferrer,width=1280,height=800');
+    } catch {
+      setErrorMsg('간트차트 팝업을 열 수 없습니다.');
     }
+  };
 
-    return '';
+  const handleAddZone = (e) => {
+    e.preventDefault();
+    const clean = newZoneInput.trim();
+    if (!clean) return;
+    const next = Array.from(new Set([...savedZones, clean]));
+    setSavedZones(next);
+    saveJson(STORAGE_ZONES_KEY, next);
+    setNewZoneInput('');
+    setNoticeMsg(`구역 '${clean}'이 추가되었습니다.`);
+  };
+
+  const handleAddAssignee = (e) => {
+    e.preventDefault();
+    const clean = newAssigneeInput.trim();
+    if (!clean) return;
+    const next = Array.from(new Set([...assigneeOptions, clean]));
+    setAssigneeOptions(next);
+    saveJson(STORAGE_ASSIGNEES_KEY, next);
+    setNewAssigneeInput('');
+    setNoticeMsg(`담당자 '${clean}'가 추가되었습니다.`);
+  };
+
+  const handleDeleteAssignee = (targetName) => {
+    const next = assigneeOptions.filter((n) => n !== targetName);
+    setAssigneeOptions(next);
+    saveJson(STORAGE_ASSIGNEES_KEY, next);
+  };
+
+  const openCopyToAircraftModal = () => {
+    const candidates = aircraftList.filter((ac) => ac !== activeAircraft);
+    if (candidates.length === 0) {
+      setErrorMsg('복사할 다른 호기 작업창이 없습니다. 먼저 호기를 추가해 주세요.');
+      return;
+    }
+    setTargetCopyAircraft(candidates[0]);
+    setShowCopyAircraftModal(true);
   };
 
   const handleCopySelectedCardsToAircraft = async (e) => {
     e.preventDefault();
-    if (copyingToAircraft || selectedCardIds.length === 0 || !targetCopyAircraft) return;
-
+    if (copyingToAircraft || !targetCopyAircraft || selectedCardIds.length === 0) return;
     setCopyingToAircraft(true);
     setErrorMsg('');
     setNoticeMsg('');
 
     try {
-      const cardsToCopy = collectCardTree(cards, selectedCardIds);
-      const targetIdSet = new Set(cardsToCopy.map((c) => c.id));
+      const treeCards = collectCardTree(cards, selectedCardIds);
+      const parents = treeCards.filter((c) => !c.parent_id).sort(sortCardsByOrder);
+      const children = treeCards.filter((c) => !!c.parent_id).sort(sortCardsByOrder);
 
-      const { data: destExisting, error: destErr } = await supabase
+      const { data: existingDestCards, error: destErr } = await supabase
         .from('job_cards')
-        .select('id, card_no, parent_id, sort_order')
+        .select('id, card_no, sort_order')
         .eq('aircraft_no', targetCopyAircraft);
-
       if (destErr) throw destErr;
 
-      let nextMainOrder = Math.max(
+      let orderSeq = Math.max(
         0,
-        ...(destExisting || [])
-          .filter((c) => !c.parent_id)
-          .map((c) => Number(c.sort_order) || 0)
+        ...(existingDestCards || []).map((c) => Number(c.sort_order) || 0)
       );
+      const oldToNewCardId = new Map();
 
-      const oldToNewId = new Map();
-      const orderedToCopy = [...cardsToCopy].sort(sortCardsByOrder);
-      const pendingChildren = [];
+      for (const p of parents) {
+        orderSeq += 1;
+        const {
+          id: oldId,
+          created_at: _c,
+          updated_at: _u,
+          parent_id: _p,
+          status: _s,
+          actual_start: _as,
+          close_date: _cd,
+          delay_start: _ds,
+          delay_end: _de,
+          hold_start: _hs,
+          delay_tag: _dt,
+          delay_sub: _dsub,
+          status_history: _sh,
+          ...rest
+        } = p;
 
-      for (const c of orderedToCopy) {
-        const isRootInSelection = !c.parent_id || !targetIdSet.has(c.parent_id);
-        if (isRootInSelection && !c.parent_id) {
-          nextMainOrder += 1;
-          const { data: insertedP, error: pErr } = await supabase
-            .from('job_cards')
-            .insert([
-              {
-                aircraft_no: targetCopyAircraft,
-                parent_id: null,
-                wbs: String(nextMainOrder),
-                zone: c.zone || 'Center Tank',
-                sta: c.sta || '',
-                bl: c.bl || '',
-                assignee: '',
-                card_no: c.card_no,
-                description: c.description,
-                status: '작업착수전',
-                delay_tag: '없음',
-                delay_sub: '해당없음',
-                delay_start: null,
-                delay_end: null,
-                hold_start: null,
-                next_ac_improve: !!c.next_ac_improve,
-                actual_start: null,
-                close_date: null,
-                note: `[${activeAircraft}에서 복사됨]`,
-                status_history: [],
-                sort_order: nextMainOrder,
-              },
-            ])
-            .select()
-            .single();
-
-          if (pErr) throw pErr;
-          oldToNewId.set(c.id, insertedP.id);
-        } else {
-          pendingChildren.push(c);
-        }
+        const { data: insP, error: pErr } = await supabase
+          .from('job_cards')
+          .insert([
+            {
+              ...rest,
+              aircraft_no: targetCopyAircraft,
+              parent_id: null,
+              status: '작업착수전',
+              actual_start: null,
+              close_date: null,
+              delay_start: null,
+              delay_end: null,
+              hold_start: null,
+              delay_tag: '없음',
+              delay_sub: '해당없음',
+              status_history: [],
+              sort_order: orderSeq,
+            },
+          ])
+          .select()
+          .single();
+        if (pErr) throw pErr;
+        oldToNewCardId.set(oldId, insP.id);
       }
 
-      let remaining = [...pendingChildren];
-      let guard = 0;
-      while (remaining.length > 0 && guard < 10) {
-        guard += 1;
-        const nextRemaining = [];
-        for (const ch of remaining) {
-          const parentInBatch = ch.parent_id && targetIdSet.has(ch.parent_id);
-          const mappedParentId = parentInBatch ? oldToNewId.get(ch.parent_id) : null;
+      for (const ch of children) {
+        orderSeq += 1;
+        const {
+          id: oldId,
+          created_at: _c,
+          updated_at: _u,
+          parent_id: oldParentId,
+          status: _s,
+          actual_start: _as,
+          close_date: _cd,
+          delay_start: _ds,
+          delay_end: _de,
+          hold_start: _hs,
+          delay_tag: _dt,
+          delay_sub: _dsub,
+          status_history: _sh,
+          ...rest
+        } = ch;
 
-          if (parentInBatch && !mappedParentId) {
-            nextRemaining.push(ch);
-            continue;
-          }
-
-          let nextOrder = Number(ch.sort_order) || 1;
-          if (!parentInBatch) {
-            nextMainOrder += 1;
-            nextOrder = nextMainOrder;
-          }
-
-          const { data: insertedC, error: cErr } = await supabase
-            .from('job_cards')
-            .insert([
-              {
-                aircraft_no: targetCopyAircraft,
-                parent_id: mappedParentId,
-                wbs: parentInBatch ? ch.wbs || null : String(nextOrder),
-                zone: ch.zone || 'Center Tank',
-                sta: ch.sta || '',
-                bl: ch.bl || '',
-                assignee: '',
-                card_no: ch.card_no,
-                description: ch.description,
-                status: '작업착수전',
-                delay_tag: '없음',
-                delay_sub: '해당없음',
-                delay_start: null,
-                delay_end: null,
-                hold_start: null,
-                next_ac_improve: !!ch.next_ac_improve,
-                actual_start: null,
-                close_date: null,
-                note: `[${activeAircraft}에서 복사됨]`,
-                status_history: [],
-                sort_order: nextOrder,
-              },
-            ])
-            .select()
-            .single();
-
-          if (cErr) throw cErr;
-          oldToNewId.set(ch.id, insertedC.id);
-        }
-        remaining = nextRemaining;
+        const { data: insC, error: cErr } = await supabase
+          .from('job_cards')
+          .insert([
+            {
+              ...rest,
+              aircraft_no: targetCopyAircraft,
+              parent_id: oldToNewCardId.get(oldParentId) || null,
+              status: '작업착수전',
+              actual_start: null,
+              close_date: null,
+              delay_start: null,
+              delay_end: null,
+              hold_start: null,
+              delay_tag: '없음',
+              delay_sub: '해당없음',
+              status_history: [],
+              sort_order: orderSeq,
+            },
+          ])
+          .select()
+          .single();
+        if (cErr) throw cErr;
+        oldToNewCardId.set(oldId, insC.id);
       }
 
-      const itemPayloads = [];
-      for (const c of cardsToCopy) {
-        const newCardId = oldToNewId.get(c.id);
-        if (!newCardId) continue;
-        for (const it of checklists[c.id] || []) {
-          itemPayloads.push({
-            card_id: newCardId,
-            title: it.title,
-            caution: it.caution || null,
-            is_done: false,
-            completed_by: '',
-            completed_at: null,
-            sort_order: it.sort_order || 1,
-          });
-        }
-      }
+      // 체크리스트 복사 (1단계 항목 먼저 삽입 후 하위 항목 parent_item_id 매핑)
+      const oldToNewItemId = new Map();
+      const itemsToCopy = treeCards.flatMap((c) =>
+        (checklists[c.id] || []).map((it) => ({ ...it, _newCardId: oldToNewCardId.get(c.id) }))
+      );
+      const topItems = itemsToCopy.filter((it) => !resolveItemParentId(it) && it._newCardId);
+      const nestedItems = itemsToCopy.filter((it) => !!resolveItemParentId(it) && it._newCardId);
 
-      if (itemPayloads.length > 0) {
-        const { error: itemErr } = await supabase
+      for (const it of topItems) {
+        const { data: insIt, error: itErr } = await supabase
           .from('card_checklist_items')
-          .insert(itemPayloads);
-        if (itemErr) throw itemErr;
+          .insert([
+            {
+              card_id: it._newCardId,
+              title: it.title,
+              caution: it.caution || null,
+              is_done: false,
+              completed_by: null,
+              completed_at: null,
+              sort_order: it.sort_order || 1,
+            },
+          ])
+          .select()
+          .single();
+        if (itErr) throw itErr;
+        oldToNewItemId.set(it.id, insIt.id);
+      }
+
+      for (const subIt of nestedItems) {
+        const oldParentItemId = resolveItemParentId(subIt);
+        const mappedParentItemId = oldToNewItemId.get(oldParentItemId) || null;
+        const { data: insSub, error: subErr } = await supabase
+          .from('card_checklist_items')
+          .insert([
+            {
+              card_id: subIt._newCardId,
+              title: subIt.title,
+              caution: subIt.caution || null,
+              parent_item_id: mappedParentItemId,
+              is_done: false,
+              completed_by: null,
+              completed_at: null,
+              sort_order: subIt.sort_order || 1,
+            },
+          ])
+          .select()
+          .single();
+        if (!subErr && insSub) {
+          oldToNewItemId.set(subIt.id, insSub.id);
+        }
       }
 
       await writeLog({
-        cardNo: 'COPY-AC',
+        cardNo: 'COPY-AIRCRAFT',
         actionType: 'STATUS',
-        detail: `${activeAircraft} → ${targetCopyAircraft} 카드 ${cardsToCopy.length}건 복사 (상태/일정/체크 초기화)`,
+        detail: `${activeAircraft} → ${targetCopyAircraft} 카드 ${treeCards.length}건 복사`,
       });
 
       setShowCopyAircraftModal(false);
       setSelectedCardIds([]);
       setNoticeMsg(
-        `${activeAircraft}에서 선택한 카드 ${cardsToCopy.length}건을 '${targetCopyAircraft}'로 넘겼습니다.`
+        `${activeAircraft}에서 ${targetCopyAircraft}(으)로 카드 ${treeCards.length}개가 복사되었습니다.`
       );
     } catch (err) {
-      console.error('타 호기 복사 오류:', err);
-      setErrorMsg(err.message || '다른 호기로 카드를 넘기는 중 오류가 발생했습니다.');
+      console.error('다른 호기 복사 오류:', err);
+      setErrorMsg(err.message || '다른 호기로 복사 중 오류가 발생했습니다.');
     } finally {
       setCopyingToAircraft(false);
     }
   };
 
-  const pushDeletedSnapshot = (entry) => {
-    setDeletedTrash((prev) => {
-      const next = [entry, ...prev].slice(0, MAX_TRASH_ITEMS);
-      saveJson(STORAGE_DELETED_TRASH_KEY, next);
-      return next;
-    });
-  };
-
   const openSelectedCardsDeleteModal = () => {
-    if (selectedCardIds.length === 0) return;
-    const selectedSet = new Set(selectedCardIds);
-    const chosenCards = cards.filter((c) => selectedSet.has(c.id));
+    const chosenCards = cards.filter((c) => selectedCardIds.includes(c.id));
     if (chosenCards.length === 0) return;
 
-    const expandedIdSet = new Set(selectedSet);
-    let extraChildCount = 0;
-    for (const c of chosenCards) {
-      if (!c.parent_id) {
-        const kids = cards.filter((k) => k.parent_id === c.id);
-        for (const k of kids) {
-          if (!expandedIdSet.has(k.id)) {
-            expandedIdSet.add(k.id);
-            extraChildCount += 1;
-          }
-        }
-      }
-    }
-
-    const totalChecklistCount = Array.from(expandedIdSet).reduce(
-      (sum, id) => sum + (checklists[id]?.length || 0),
+    const allTree = collectCardTree(
+      cards,
+      chosenCards.map((c) => c.id)
+    );
+    const chosenSet = new Set(chosenCards.map((c) => c.id));
+    const extraChildCount = allTree.filter((c) => !chosenSet.has(c.id)).length;
+    const totalChecklistCount = allTree.reduce(
+      (sum, c) => sum + (checklists[c.id]?.length || 0),
       0
     );
 
@@ -2157,7 +1136,10 @@ export default function App() {
         const snapshotItems = [];
         for (const id of idsToDelete) {
           for (const it of checklists[id] || []) {
-            snapshotItems.push(it);
+            snapshotItems.push({
+              ...it,
+              _resolvedParentItemId: resolveItemParentId(it),
+            });
           }
         }
 
@@ -2261,13 +1243,26 @@ export default function App() {
           label: `[${targetCard.card_no}] 세부항목: ${targetItem.title}`,
           card_no: targetCard.card_no,
           card_id: targetCard.id,
-          item: targetItem,
+          item: {
+            ...targetItem,
+            _resolvedParentItemId: resolveItemParentId(targetItem),
+          },
         });
 
-        setChecklists((prev) => ({
-          ...prev,
-          [targetCard.id]: (prev[targetCard.id] || []).filter((i) => i.id !== targetItem.id),
-        }));
+        const nextItems = (checklists[targetCard.id] || []).filter(
+          (i) => i.id !== targetItem.id && resolveItemParentId(i) !== targetItem.id
+        );
+        const nextChecklistsMap = {
+          ...checklists,
+          [targetCard.id]: nextItems,
+        };
+        setChecklists(nextChecklistsMap);
+
+        await syncParentMainCardAutoStatus(
+          targetCard.parent_id || targetCard.id,
+          nextChecklistsMap,
+          cards
+        );
 
         await writeLog({
           cardId: targetCard.id,
@@ -2357,22 +1352,64 @@ export default function App() {
           oldToNewCardId.set(oldId, insertedC.id);
         }
 
-        const itemPayloads = [];
-        for (const it of oldItems) {
+        const oldToNewItemId = new Map();
+        const topItems = oldItems.filter(
+          (it) => !(it._resolvedParentItemId || it.parent_item_id) && oldToNewCardId.get(it.card_id)
+        );
+        const subItems = oldItems.filter(
+          (it) => !!(it._resolvedParentItemId || it.parent_item_id) && oldToNewCardId.get(it.card_id)
+        );
+
+        for (const it of topItems) {
           const newCardId = oldToNewCardId.get(it.card_id);
-          if (!newCardId) continue;
-          const { id: _itId, created_at: _itCreated, ...restItem } = it;
-          itemPayloads.push({
-            ...restItem,
-            card_id: newCardId,
-          });
+          const {
+            id: oldItId,
+            created_at: _itCreated,
+            _resolvedParentItemId: _rp,
+            parent_item_id: _pi,
+            ...restItem
+          } = it;
+          const { data: insIt, error: itErr } = await supabase
+            .from('card_checklist_items')
+            .insert([{ ...restItem, card_id: newCardId }])
+            .select()
+            .single();
+          if (itErr) throw itErr;
+          oldToNewItemId.set(oldItId, insIt.id);
         }
 
-        if (itemPayloads.length > 0) {
-          const { error: itErr } = await supabase
+        for (const sub of subItems) {
+          const newCardId = oldToNewCardId.get(sub.card_id);
+          const oldParentItId = sub._resolvedParentItemId || sub.parent_item_id;
+          const mappedParentItId = oldToNewItemId.get(oldParentItId) || null;
+          const {
+            id: oldSubId,
+            created_at: _subCreated,
+            _resolvedParentItemId: _rp,
+            parent_item_id: _pi,
+            ...restSub
+          } = sub;
+          const { data: insSub, error: subErr } = await supabase
             .from('card_checklist_items')
-            .insert(itemPayloads);
-          if (itErr) throw itErr;
+            .insert([
+              {
+                ...restSub,
+                card_id: newCardId,
+                ...(mappedParentItId ? { parent_item_id: mappedParentItId } : {}),
+              },
+            ])
+            .select()
+            .single();
+          if (!subErr && insSub) {
+            oldToNewItemId.set(oldSubId, insSub.id);
+            if (mappedParentItId) {
+              setSubChecklistParentMap((prev) => {
+                const next = { ...prev, [insSub.id]: mappedParentItId };
+                saveJson(STORAGE_SUBCHECKLIST_PARENTS_KEY, next);
+                return next;
+              });
+            }
+          }
         }
 
         await writeLog({
@@ -2395,7 +1432,12 @@ export default function App() {
           );
         }
 
-        const { id: _oldId, created_at: _oldCreated, ...itemPayload } = entry.item;
+        const {
+          id: _oldId,
+          created_at: _oldCreated,
+          _resolvedParentItemId: _rp,
+          ...itemPayload
+        } = entry.item;
         const { error: insErr } = await supabase.from('card_checklist_items').insert([
           {
             ...itemPayload,
@@ -2623,7 +1665,7 @@ export default function App() {
       next_ac_improve: !!activeDetailCard.next_ac_improve,
       note: activeDetailCard.note || '',
     });
-    // 카드가 바뀌거나 저장/상태가 갱신될 때 폼 동기화
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     activeDetailCard?.id,
     activeDetailCard?.status,
@@ -2759,7 +1801,6 @@ export default function App() {
       const nextOrder = Math.max(0, ...siblings.map((c) => Number(c.sort_order) || 0)) + 1;
       const cleanAssignee = cdfAssigneeInput.trim();
 
-      // CDF가 발행되어도 진행 가능하면 '진행중' 유지 (무조건 Hold 아님)
       const { data: inserted, error } = await supabase
         .from('job_cards')
         .insert([
@@ -2882,7 +1923,6 @@ export default function App() {
     }
   };
 
-  // 상세창에서 Hold 흔적 원클릭 초기화
   const handleResetHoldFields = async (targetCard) => {
     if (!targetCard) return;
     setErrorMsg('');
@@ -2964,7 +2004,6 @@ export default function App() {
     const nextDelayEnd = editForm.delay_end ? normalizeYmd(editForm.delay_end) : null;
     const hasDelayDates = Boolean(nextDelayStart || nextDelayEnd);
 
-    // 날짜를 둘 다 비우면 Hold 사유도 초기화, 날짜를 수정하면 이력(status_history)도 동기화
     const finalDelayTag = hasDelayDates
       ? editForm.delay_tag === '없음'
         ? HOLD_REASON_OPTIONS[0]
@@ -2984,7 +2023,9 @@ export default function App() {
         )
       : stripHoldFromHistory(targetCard.status_history);
 
-    const sortedWaitDates = persistLocalWaitDates(targetCard.id, editForm.wait_dates);
+    // 삭제된 날짜가 되돌아오지 않도록 빈 배열 []까지 명확히 저장
+    const sortedWaitDates = persistLocalWaitDates(targetCard.id, editForm.wait_dates || []);
+    const nowIso = new Date().toISOString();
 
     const payload = {
       card_no: nextCardNo,
@@ -3003,7 +2044,7 @@ export default function App() {
       actual_start: editForm.actual_start ? normalizeYmd(editForm.actual_start) : null,
       close_date: editForm.close_date ? normalizeYmd(editForm.close_date) : null,
       note: editForm.note,
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     };
 
     const { error } = await supabase
@@ -3349,6 +2390,8 @@ export default function App() {
               .filter(Boolean)
           )
         ).sort()
+      : Array.isArray(reasonMeta.waitDates)
+      ? Array.from(new Set(reasonMeta.waitDates.map(normalizeYmd).filter(Boolean))).sort()
       : existingWaits;
 
     const nextHistory = addStatusHistory(
@@ -3374,7 +2417,6 @@ export default function App() {
       nextDelayTag = reasonMeta.tag || HOLD_REASON_OPTIONS[0];
       nextDelaySub = (reasonMeta.reason || '').trim() || '해당없음';
     } else if (isPreStartNext) {
-      // 작업착수전: 착수일·종료일 및 Hold 흔적 초기화
       nextActualStart = null;
       nextCloseDate = null;
       nextDelayStart = null;
@@ -3383,7 +2425,6 @@ export default function App() {
       nextDelayTag = '없음';
       nextDelaySub = '해당없음';
     } else if (isWaitingNext) {
-      // 대기: 선행작업 등 대기 상태이므로 Hold 흔적은 초기화하고 대기일 목록에 actionDate 누적
       nextDelayStart = null;
       nextDelayEnd = null;
       nextHoldStart = null;
@@ -3447,14 +2488,14 @@ export default function App() {
       return;
     }
 
-    persistLocalWaitDates(card.id, nextWaitDates);
+    const savedWaitDates = persistLocalWaitDates(card.id, nextWaitDates);
 
     const savedRow = {
       ...card,
       ...fullUpdates,
       ...(updatedRows?.[0] || {}),
       status: nextStatus,
-      wait_dates: nextWaitDates,
+      wait_dates: savedWaitDates,
     };
     const updatedList = cards.map((c) => (c.id === card.id ? savedRow : c));
     setCards(updatedList);
@@ -3474,19 +2515,18 @@ export default function App() {
       cardNo: card.card_no,
       actionType: isHoldNext ? 'HOLD' : 'STATUS',
       detail: `상태: ${card.status} → ${nextStatus}${
-        isWaitingNext ? ` (대기일 ${actionDate}, 누적 ${nextWaitDates.length}일)` : ''
+        isWaitingNext ? ` (대기일 ${actionDate}, 누적 ${savedWaitDates.length}일)` : ''
       }${reasonText ? ` (${reasonText})` : ''} (${actionDate})`,
       actor: card.assignee || '현장작업자',
     });
 
     setNoticeMsg(
       `[${card.card_no}] '${card.status}' → '${nextStatus}' 변경 완료 (${actionDate})${
-        isWaitingNext ? ` · 대기일 ${nextWaitDates.join(', ')}` : ''
+        isWaitingNext ? ` · 대기일 ${savedWaitDates.join(', ')}` : ''
       }${parentSyncNotice}`
     );
   };
 
-  // 상태 변경 시 확인 창 1개만 띄우기
   const handleStatusChange = (card, nextStatus) => {
     if (!card || !nextStatus || card.status === nextStatus) return;
 
@@ -3659,10 +2699,17 @@ export default function App() {
       ...insertedItem,
       parent_item_id: insertedItem.parent_item_id || parentItemId || null,
     };
-    setChecklists((prev) => ({
-      ...prev,
-      [cardId]: [...(prev[cardId] || []), normalized],
-    }));
+    setChecklists((prev) => {
+      const next = {
+        ...prev,
+        [cardId]: [...(prev[cardId] || []), normalized],
+      };
+      const targetCard = cards.find((c) => c.id === cardId);
+      if (targetCard) {
+        syncParentMainCardAutoStatus(targetCard.parent_id || targetCard.id, next, cards);
+      }
+      return next;
+    });
     if (parentItemId && normalized.id) {
       setSubChecklistParentMap((prev) => {
         const next = { ...prev, [normalized.id]: parentItemId };
@@ -3836,9 +2883,7 @@ export default function App() {
       ),
     }));
 
-    setNoticeMsg(
-      `[${card.card_no}] '${item.title}' 담당자: ${cleanWorker || '미지정'}`
-    );
+    setNoticeMsg(`[${card.card_no}] '${item.title}' 담당자: ${cleanWorker || '미지정'}`);
   };
 
   const handleRequestToggleChecklistItem = (card, item) => {
@@ -4024,9 +3069,7 @@ export default function App() {
               isCompleting ? 'text-emerald-900' : 'text-amber-950'
             }`}
           >
-            {isCompleting
-              ? '이 작업 끝난 거 맞습니까?'
-              : '이 작업 완료를 취소하겠습니까?'}
+            {isCompleting ? '이 작업 끝난 거 맞습니까?' : '이 작업 완료를 취소하겠습니까?'}
           </span>
           <span
             className={`rounded px-2 py-0.5 text-[10px] font-bold ${
@@ -4425,7 +3468,6 @@ export default function App() {
     );
   };
 
-  // 3단 구조 상세창 (1. 기본정보·착수일/종료일 / 2. 대기일 목록 & Hold 관리 / 3. 연계CDF·메모)
   const renderInlineDetailPanel = (targetCard) => {
     const items = getCardEffectiveItems(targetCard.id);
     const doneCount = items.filter((i) => i.is_done).length;
@@ -4477,7 +3519,6 @@ export default function App() {
         </div>
 
         <form onSubmit={(e) => handleSaveCardDetails(e, targetCard)} className="space-y-3">
-          {/* 1단: 기본 정보 및 착수일/종료일 */}
           <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
             <div className="text-[11px] font-bold text-slate-800">1. 기본 정보 및 착수일</div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -4587,13 +3628,11 @@ export default function App() {
             </div>
           </div>
 
-          {/* 2단: 대기일 목록 (뛰엄뛰엄) & Hold 관리(초기화 포함) */}
           <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-3">
             <div className="text-[11px] font-bold text-slate-800">
               2. 대기일 목록 &amp; Hold 관리
             </div>
 
-            {/* 대기일 개별 날짜 추가/삭제 */}
             <div className="space-y-2 rounded-lg border border-amber-200/80 bg-amber-50/40 p-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold text-amber-900">
@@ -4642,7 +3681,6 @@ export default function App() {
               )}
             </div>
 
-            {/* Hold 수동 수정 및 초기화 */}
             <div className="space-y-2 rounded-lg border border-rose-200/80 bg-rose-50/35 p-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold text-rose-900">
@@ -4728,7 +3766,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* 3단: 연계 CDF · 차기 호기 개선 · 현장 메모 */}
           <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
             <div className="text-[11px] font-bold text-slate-800">
               3. 연계 CDF · 차기 호기 개선 · 메모
@@ -4853,7 +3890,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
-      {/* 상태 변환 단일 확인 모달 */}
       {statusConfirmModal.open && statusConfirmModal.card && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <form
@@ -5051,7 +4087,6 @@ export default function App() {
         </div>
       )}
 
-      {/* 모바일(md 미만) 기체 내부용 전체창 작업 모달 */}
       {mobileSheetCardId && (() => {
         const targetCard = cards.find((c) => c.id === mobileSheetCardId);
         if (!targetCard) return null;
@@ -5943,7 +4978,6 @@ export default function App() {
           </div>
         )}
 
-        {/* 6단계 상태 반영 클릭형 KPI 요약 바 */}
         <section className="grid grid-cols-2 gap-2 sm:grid-cols-7">
           <button
             type="button"
@@ -6099,7 +5133,13 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={handleExportDailyReportExcel}
+                onClick={() => {
+                  if (typeof handleExportDailyReportExcel === 'function') {
+                    handleExportDailyReportExcel();
+                  } else {
+                    setNoticeMsg('일일보고서 엑셀 내보내기 함수 연결을 확인해 주세요.');
+                  }
+                }}
                 className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100"
               >
                 일일보고서 엑셀
@@ -6420,7 +5460,6 @@ export default function App() {
                       : 'border-slate-200 bg-white'
                   }`}
                 >
-                  {/* 모바일(md 미만) 기체 내부 다크 카드 뷰 */}
                   <div
                     onClick={() => setMobileSheetCardId(main.id)}
                     className={`cursor-pointer rounded-xl bg-[#202020] text-[#e6e6e4] md:hidden ${
@@ -6479,7 +5518,6 @@ export default function App() {
                     {!isCompactView && renderMobileChecklistBlock(main)}
                   </div>
 
-                  {/* 데스크톱(md 이상) 기존 카드 뷰 */}
                   <div className={`hidden md:block ${isCompactView ? 'p-3' : 'p-4'}`}>
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">

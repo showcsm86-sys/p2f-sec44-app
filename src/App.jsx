@@ -418,42 +418,105 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists, zoneOptions }) {
   const [searchText, setSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState('전체');
   const [zoneFilter, setZoneFilter] = useState('전체');
-
-  const filteredCards = useMemo(() => {
-    const q = searchText.trim().toLowerCase();
-    return cards.filter((c) => {
-      const okStatus = statusFilter === '전체' || c.status === statusFilter;
-      const okZone = zoneFilter === '전체' || c.zone === zoneFilter;
-      if (!okStatus || !okZone) return false;
-      if (!q) return true;
-      return [c.card_no, c.description, c.status, c.zone, c.assignee]
-        .filter(Boolean)
-        .some((v) => String(v).toLowerCase().includes(q));
-    });
-  }, [cards, searchText, statusFilter, zoneFilter]);
+  const [showChildren, setShowChildren] = useState(true);
 
   const totalChecklistCount = useMemo(
     () => Object.values(checklists || {}).reduce((acc, arr) => acc + (arr?.length || 0), 0),
     [checklists]
   );
 
+  const visibleCards = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return cards.filter((c) => {
+      if (!showChildren && c.parent_id) return false;
+      const okStatus = statusFilter === '전체' || c.status === statusFilter;
+      const okZone = zoneFilter === '전체' || c.zone === zoneFilter;
+      if (!okStatus || !okZone) return false;
+      if (!q) return true;
+      return [c.card_no, c.description, c.status, c.zone, c.assignee, c.sta]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(q));
+    });
+  }, [cards, checklists, searchText, statusFilter, zoneFilter, showChildren]);
+
+  const timelineRange = useMemo(() => {
+    const dates = [];
+    for (const c of visibleCards) {
+      for (const d of [c.actual_start, c.delay_start, c.delay_end, c.close_date]) {
+        const ymd = normalizeYmd(d);
+        if (ymd) dates.push(new Date(`${ymd}T00:00:00`).getTime());
+      }
+    }
+    const todayMs = new Date(`${todayStr()}T00:00:00`).getTime();
+    const minMs = dates.length > 0 ? Math.min(...dates, todayMs - 7 * 86400000) : todayMs - 7 * 86400000;
+    const maxMs = dates.length > 0 ? Math.max(...dates, todayMs + 14 * 86400000) : todayMs + 14 * 86400000;
+    const dayMs = 86400000;
+    const totalDays = Math.max(14, Math.round((maxMs - minMs) / dayMs) + 1);
+    return { minMs, totalDays, dayMs };
+  }, [visibleCards]);
+
+  const getBarStyle = (card) => {
+    const startYmd = normalizeYmd(card.actual_start || card.delay_start);
+    const endYmd = normalizeYmd(
+      card.close_date ||
+        (card.status === 'Close' ? card.updated_at : '') ||
+        card.delay_end ||
+        todayStr()
+    );
+    if (!startYmd) return null;
+
+    const startMs = new Date(`${startYmd}T00:00:00`).getTime();
+    const endMs = Math.max(startMs, new Date(`${endYmd}T00:00:00`).getTime());
+    const leftPct = Math.max(
+      0,
+      Math.min(96, ((startMs - timelineRange.minMs) / (timelineRange.totalDays * timelineRange.dayMs)) * 100)
+    );
+    const widthPct = Math.max(
+      4,
+      Math.min(
+        100 - leftPct,
+        ((endMs - startMs + timelineRange.dayMs) / (timelineRange.totalDays * timelineRange.dayMs)) * 100
+      )
+    );
+
+    const barColor =
+      card.status === 'Close'
+        ? 'bg-emerald-500'
+        : card.status === 'Hold'
+        ? 'bg-rose-500'
+        : card.status === 'Card close 대기'
+        ? 'bg-violet-500'
+        : card.status === '대기'
+        ? 'bg-amber-500'
+        : 'bg-blue-600';
+
+    return { left: `${leftPct}%`, width: `${widthPct}%`, barColor };
+  };
+
   return (
     <div className="min-h-screen bg-slate-100 p-4 text-xs text-slate-900">
-      <div className="mx-auto max-w-6xl space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
-          <h1 className="text-base font-bold">{aircraftNo} 간트차트 보기</h1>
+      <div className="mx-auto max-w-7xl space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+          <div>
+            <h1 className="text-base font-bold">{aircraftNo} 간트차트 보기</h1>
+            <div className="text-[11px] text-slate-500">
+              구역({Math.max(0, (zoneOptions || []).length - 1)}개) · 표시 {visibleCards.length}/
+              {cards.length}건 · 세부항목 {totalChecklistCount}건
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center gap-2">
             <input
               type="text"
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
-              placeholder="카드번호, 작업명, 상태, 구역 검색"
-              className="w-60 rounded border border-slate-300 px-2.5 py-1 text-xs focus:border-blue-500 focus:outline-none"
+              placeholder="카드번호, 작업명, 담당자, STA 검색"
+              className="w-60 rounded border border-slate-300 px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
             />
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
-              className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+              className="rounded border border-slate-300 bg-white px-2 py-1.5 text-xs"
             >
               <option value="전체">상태: 전체</option>
               {STATUS_OPTIONS.map((st) => (
@@ -465,7 +528,7 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists, zoneOptions }) {
             <select
               value={zoneFilter}
               onChange={(e) => setZoneFilter(e.target.value)}
-              className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+              className="rounded border border-slate-300 bg-white px-2 py-1.5 text-xs"
             >
               {(zoneOptions || ['전체']).map((z) => (
                 <option key={z} value={z}>
@@ -473,15 +536,24 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists, zoneOptions }) {
                 </option>
               ))}
             </select>
-            {(searchText || statusFilter !== '전체' || zoneFilter !== '전체') && (
+            <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-1.5 text-[11px] font-semibold">
+              <input
+                type="checkbox"
+                checked={showChildren}
+                onChange={(e) => setShowChildren(e.target.checked)}
+              />
+              하위/CDF 포함
+            </label>
+            {(searchText || statusFilter !== '전체' || zoneFilter !== '전체' || !showChildren) && (
               <button
                 type="button"
                 onClick={() => {
                   setSearchText('');
                   setStatusFilter('전체');
                   setZoneFilter('전체');
+                  setShowChildren(true);
                 }}
-                className="rounded border border-slate-300 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
+                className="rounded border border-slate-300 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
               >
                 초기화
               </button>
@@ -489,39 +561,114 @@ function GanttPopoutWindow({ aircraftNo, cards, checklists, zoneOptions }) {
             <button
               type="button"
               onClick={() => window.close()}
-              className="rounded border border-slate-300 px-3 py-1 font-semibold text-slate-700 hover:bg-slate-100"
+              className="rounded border border-slate-300 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-100"
             >
               창 닫기
             </button>
           </div>
         </div>
 
-        <div className="text-slate-500">
-          구역({Math.max(0, (zoneOptions || []).length - 1)}개) · 표시 {filteredCards.length}/
-          {cards.length}건 · 세부항목 {totalChecklistCount}건
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+          <div>
+            기준 범위: {new Date(timelineRange.minMs).toISOString().slice(0, 10)} ~{' '}
+            {new Date(timelineRange.minMs + (timelineRange.totalDays - 1) * timelineRange.dayMs)
+              .toISOString()
+              .slice(0, 10)}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2.5 w-2.5 rounded-sm bg-blue-600" /> 진행중
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2.5 w-2.5 rounded-sm bg-amber-500" /> 대기
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2.5 w-2.5 rounded-sm bg-rose-500" /> Hold
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2.5 w-2.5 rounded-sm bg-violet-500" /> Close대기
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2.5 w-2.5 rounded-sm bg-emerald-500" /> Close
+            </span>
+          </div>
         </div>
 
-        <div className="divide-y divide-slate-100">
-          {filteredCards.length === 0 ? (
-            <div className="py-6 text-center text-slate-400">검색 조건에 맞는 카드가 없습니다.</div>
+        <div className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+          {visibleCards.length === 0 ? (
+            <div className="py-8 text-center text-slate-400">
+              검색 조건에 맞는 카드가 없습니다.
+            </div>
           ) : (
-            filteredCards.map((c) => (
-              <div key={c.id} className="flex items-center justify-between gap-2 py-2">
-                <div className="min-w-0">
-                  <span className="font-bold text-slate-900">{c.card_no}</span>{' '}
-                  <span className="text-slate-700">{c.description}</span>
+            visibleCards.map((c) => {
+              const items = checklists?.[c.id] || [];
+              const done = items.filter((i) => i.is_done).length;
+              const pct = calcProgressPct(done, items.length, c.status);
+              const bar = getBarStyle(c);
+              const isChild = Boolean(c.parent_id);
+
+              return (
+                <div
+                  key={c.id}
+                  className={`grid grid-cols-1 items-center gap-2 px-3 py-2 md:grid-cols-12 ${
+                    isChild ? 'bg-slate-50/70' : 'bg-white'
+                  }`}
+                >
+                  <div className="min-w-0 md:col-span-5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {isChild && <span className="text-slate-400">└</span>}
+                      {isCdfCard(c) && (
+                        <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
+                          CDF
+                        </span>
+                      )}
+                      <span className="font-bold text-slate-900">{c.card_no}</span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${getStatusBadgeStyle(
+                          c.status
+                        )}`}
+                      >
+                        {c.status}
+                      </span>
+                      <span className="text-[10px] font-semibold text-blue-700">{pct}%</span>
+                    </div>
+                    <div className="truncate text-[11px] text-slate-600">{c.description}</div>
+                    <div className="text-[10px] text-slate-400">
+                      {c.zone || '-'}
+                      {c.assignee ? ` · ${c.assignee}` : ''} · 착수 {c.actual_start || '-'} · 종료{' '}
+                      {c.close_date || '-'}
+                    </div>
+                  </div>
+
+                  <div className="md:col-span-7">
+                    <div className="relative h-6 w-full overflow-hidden rounded bg-slate-100">
+                      {bar ? (
+                        <div
+                          style={{ left: bar.left, width: bar.width }}
+                          title={`${c.card_no} (${c.status}) · 착수 ${c.actual_start || '-'} ~ 종료 ${
+                            c.close_date || '-'
+                          }`}
+                          className={`absolute top-1 h-4 rounded ${bar.barColor} px-1.5 text-[10px] font-bold leading-4 text-white truncate`}
+                        >
+                          {c.card_no}
+                        </div>
+                      ) : (
+                        <div className="flex h-full items-center px-2 text-[10px] text-slate-400">
+                          착수일 미입력 (작업착수전/대기)
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 </div>
-                <div className="shrink-0 text-[11px] text-slate-500">
-                  {c.status} · 착수 {c.actual_start || '-'} · 종료 {c.close_date || '-'}
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>
     </div>
   );
 }
+
 
 export default function App() {
   const isGanttWindow = useMemo(() => {

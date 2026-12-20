@@ -707,6 +707,7 @@ export default function App() {
   const [cards, setCards] = useState([]);
   const [checklists, setChecklists] = useState({});
   const [loading, setLoading] = useState(false);
+  const workspaceReqSeqRef = React.useRef(0);
   const [errorMsg, setErrorMsg] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
 
@@ -1317,70 +1318,79 @@ export default function App() {
   };
 
   const loadAircraftWorkspace = useCallback(async (aircraftNo) => {
-    setLoading(true);
-    setErrorMsg('');
-    setExpandedParentIds({});
-    setExpandedChildIds({});
-    setExpandedChecklistParentIds({});
-    setInlineConfirmState({ itemId: null, mode: 'complete', card: null, item: null });
+  const reqSeq = ++workspaceReqSeqRef.current;
+  setLoading(true);
+  setErrorMsg('');
+  setExpandedParentIds({});
+  setExpandedChildIds({});
+  setExpandedChecklistParentIds({});
+  setInlineConfirmState({ itemId: null, mode: 'complete', card: null, item: null });
 
-    try {
-      const { data: allAircraftRows } = await supabase.from('job_cards').select('aircraft_no');
-      if (allAircraftRows && allAircraftRows.length > 0) {
-        const dbAircrafts = allAircraftRows.map((r) => r.aircraft_no);
-        setAircraftList((prev) => {
-          const base = prev.length > 0 ? prev : DEFAULT_AIRCRAFTS;
-          const merged = Array.from(new Set([...base, ...dbAircrafts].filter(Boolean)));
-          saveJson(STORAGE_AIRCRAFT_KEY, merged);
+  try {
+    const { data: allAircraftRows } = await supabase.from('job_cards').select('aircraft_no');
+    if (reqSeq !== workspaceReqSeqRef.current) return;
+
+    if (allAircraftRows && allAircraftRows.length > 0) {
+      const dbAircrafts = allAircraftRows.map((r) => r.aircraft_no);
+      setAircraftList((prev) => {
+        const base = prev.length > 0 ? prev : DEFAULT_AIRCRAFTS;
+        const merged = Array.from(new Set([...base, ...dbAircrafts].filter(Boolean)));
+        saveJson(STORAGE_AIRCRAFT_KEY, merged);
+        return merged;
+      });
+    }
+
+    const { data: cardRows, error: cardError } = await supabase
+      .from('job_cards')
+      .select('*')
+      .eq('aircraft_no', aircraftNo)
+      .order('sort_order', { ascending: true })
+      .order('card_no', { ascending: true });
+    if (cardError) throw cardError;
+    if (reqSeq !== workspaceReqSeqRef.current) return;
+
+    const currentCards = cardRows || [];
+    setCards(currentCards);
+
+    const cardIds = currentCards.map((c) => c.id);
+    if (cardIds.length > 0) {
+      const { data: itemRows, error: itemError } = await supabase
+        .from('card_checklist_items')
+        .select('*')
+        .in('card_id', cardIds)
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: true });
+      if (itemError) throw itemError;
+      if (reqSeq !== workspaceReqSeqRef.current) return;
+
+      const grouped = {};
+      const dbParentMap = {};
+      for (const item of itemRows || []) {
+        if (!grouped[item.card_id]) grouped[item.card_id] = [];
+        grouped[item.card_id].push(item);
+        if (item.parent_item_id) dbParentMap[item.id] = item.parent_item_id;
+      }
+      setChecklists(grouped);
+      if (Object.keys(dbParentMap).length > 0) {
+        setSubChecklistParentMap((prev) => {
+          const merged = { ...prev, ...dbParentMap };
+          saveJson(STORAGE_SUBCHECKLIST_PARENTS_KEY, merged);
           return merged;
         });
       }
-
-      const { data: cardRows, error: cardError } = await supabase
-        .from('job_cards')
-        .select('*')
-        .eq('aircraft_no', aircraftNo)
-        .order('sort_order', { ascending: true })
-        .order('card_no', { ascending: true });
-      if (cardError) throw cardError;
-
-      const currentCards = cardRows || [];
-      setCards(currentCards);
-
-      const cardIds = currentCards.map((c) => c.id);
-      if (cardIds.length > 0) {
-        const { data: itemRows, error: itemError } = await supabase
-          .from('card_checklist_items')
-          .select('*')
-          .in('card_id', cardIds)
-          .order('sort_order', { ascending: true })
-          .order('created_at', { ascending: true });
-        if (itemError) throw itemError;
-
-        const grouped = {};
-        const dbParentMap = {};
-        for (const item of itemRows || []) {
-          if (!grouped[item.card_id]) grouped[item.card_id] = [];
-          grouped[item.card_id].push(item);
-          if (item.parent_item_id) dbParentMap[item.id] = item.parent_item_id;
-        }
-        setChecklists(grouped);
-        if (Object.keys(dbParentMap).length > 0) {
-          setSubChecklistParentMap((prev) => {
-            const merged = { ...prev, ...dbParentMap };
-            saveJson(STORAGE_SUBCHECKLIST_PARENTS_KEY, merged);
-            return merged;
-          });
-        }
-      } else {
-        setChecklists({});
-      }
-    } catch (err) {
-      setErrorMsg(err.message || '데이터를 불러오는 중 오류가 발생했습니다.');
-    } finally {
+    } else {
+      setChecklists({});
+    }
+  } catch (err) {
+    if (reqSeq !== workspaceReqSeqRef.current) return;
+    setErrorMsg(err.message || '데이터를 불러오는 중 오류가 발생했습니다.');
+  } finally {
+    if (reqSeq === workspaceReqSeqRef.current) {
       setLoading(false);
     }
-  }, []);
+  }
+}, []);
+
 
   const handleConfirmDelete = async (e) => {
     e.preventDefault();

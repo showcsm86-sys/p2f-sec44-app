@@ -1040,14 +1040,16 @@ export default function App() {
   };
 
   const openGanttPopup = () => {
-    try {
-      const url = new URL(window.location.href);
-      url.searchParams.set('view', 'gantt');
-      window.open(url.toString(), '_blank', 'noopener,noreferrer,width=1280,height=800');
-    } catch {
-      setErrorMsg('간트차트 팝업을 열 수 없습니다.');
-    }
-  };
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set('view', 'gantt');
+    url.searchParams.set('aircraft', activeAircraft);
+    window.open(url.toString(), '_blank', 'noopener,noreferrer,width=1280,height=800');
+  } catch {
+    setErrorMsg('간트차트 팝업을 열 수 없습니다.');
+  }
+};
+
 
   const handleAddZone = (e) => {
     e.preventDefault();
@@ -2634,11 +2636,18 @@ export default function App() {
       return matchesZone && matchesStatus && matchesNdt && matchesQuery;
     });
   }, [mainCards, childrenByParent, checklists, zoneFilter, statusFilter, onlyNdtFilter, searchQuery]);
+useEffect(() => {
+  if (!isGanttWindow) return;
+  const paramAircraft = new URLSearchParams(window.location.search).get('aircraft');
+  if (paramAircraft && paramAircraft !== activeAircraft) {
+    setActiveAircraft(paramAircraft);
+  }
+}, [isGanttWindow, activeAircraft]);
 
   if (isGanttWindow) {
     return (
       <GanttPopoutWindow
-        aircraftNo={activeAircraft}
+        aircraftNo={new URLSearchParams(window.location.search).get('aircraft') || activeAircraft}
         cards={cards}
         checklists={checklists}
         zoneOptions={filterZoneOptions}

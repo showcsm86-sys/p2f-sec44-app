@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { supabase } from './supabaseClient'; // 실제 Supabase 클라이언트 경로에 맞게 수정하세요.
+﻿import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { supabase } from './lib/supabase'; // 실제 Supabase 클라이언트 경로에 맞게 수정하세요.
 
 const DEFAULT_AIRCRAFTS = ['1호기', '2호기'];
 const STATUS_OPTIONS = [

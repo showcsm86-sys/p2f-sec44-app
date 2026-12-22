@@ -462,6 +462,14 @@ function stripHoldFromHistory(historyList) {
   return list.filter((h) => h?.status !== 'Hold');
 }
 
+function appendUniqueNoteLine(existingNote, line) {
+  if (!line) return existingNote || '';
+  const current = String(existingNote || '');
+  const lines = current.split('\n').map((l) => l.trim());
+  if (lines.includes(line.trim())) return current;
+  return current ? `${current}\n${line}` : line;
+}
+
 function getClosedBarSegments(card, startRaw, endRaw) {
   const dayMs = 24 * 60 * 60 * 1000;
   const sTs = new Date(`${startRaw}T00:00:00`).getTime();
@@ -534,7 +542,9 @@ function getDelayReasons(card) {
       start: h.start || card.delay_start || card.hold_start || '',
       end: h.end || card.delay_end || '',
       tag: h.tag || card.delay_tag || '기타',
-      reason: h.reason || (card.delay_sub && card.delay_sub !== '해당없음' ? card.delay_sub : '사유 미기재'),
+      reason:
+        h.reason ||
+        (card.delay_sub && card.delay_sub !== '해당없음' ? card.delay_sub : '사유 미기재'),
     }));
 
   if (items.length > 0) return items;
@@ -547,7 +557,8 @@ function getDelayReasons(card) {
         start: card.delay_start || card.hold_start || '',
         end: card.delay_end || card.close_date || '',
         tag: card.delay_tag,
-        reason: card.delay_sub && card.delay_sub !== '해당없음' ? card.delay_sub : '사유 미기재',
+        reason:
+          card.delay_sub && card.delay_sub !== '해당없음' ? card.delay_sub : '사유 미기재',
       },
     ];
   }
@@ -1160,7 +1171,6 @@ export default function App() {
   const [quickBulkText, setQuickBulkText] = useState('');
   const [quickBulkSubmitting, setQuickBulkSubmitting] = useState(false);
 
-  // 단일 상태 변경 확인 창 (적용일 / 대기일 목록 / Hold 사유 / Close 경고 통합)
   const [statusConfirmModal, setStatusConfirmModal] = useState({
     open: false,
     card: null,
@@ -2623,18 +2633,10 @@ export default function App() {
       next_ac_improve: !!activeDetailCard.next_ac_improve,
       note: activeDetailCard.note || '',
     });
-    // 카드가 바뀌거나 저장/상태가 갱신될 때 폼 동기화
   }, [
-    activeDetailCard?.id,
-    activeDetailCard?.status,
-    activeDetailCard?.delay_start,
-    activeDetailCard?.delay_end,
-    activeDetailCard?.actual_start,
-    activeDetailCard?.close_date,
-    activeDetailCard?.delay_tag,
-    activeDetailCard?.delay_sub,
-    activeDetailCard?.note,
-    activeDetailCard?.updated_at,
+    activeDetailCard,
+    localWaitDatesMap,
+    savedZones,
   ]);
 
   const { mainCards, childrenByParent } = useMemo(() => {
@@ -2759,7 +2761,6 @@ export default function App() {
       const nextOrder = Math.max(0, ...siblings.map((c) => Number(c.sort_order) || 0)) + 1;
       const cleanAssignee = cdfAssigneeInput.trim();
 
-      // CDF가 발행되어도 진행 가능하면 '진행중' 유지 (무조건 Hold 아님)
       const { data: inserted, error } = await supabase
         .from('job_cards')
         .insert([
@@ -2882,7 +2883,6 @@ export default function App() {
     }
   };
 
-  // 상세창에서 Hold 흔적 원클릭 초기화
   const handleResetHoldFields = async (targetCard) => {
     if (!targetCard) return;
     setErrorMsg('');
@@ -2964,7 +2964,6 @@ export default function App() {
     const nextDelayEnd = editForm.delay_end ? normalizeYmd(editForm.delay_end) : null;
     const hasDelayDates = Boolean(nextDelayStart || nextDelayEnd);
 
-    // 날짜를 둘 다 비우면 Hold 사유도 초기화, 날짜를 수정하면 이력(status_history)도 동기화
     const finalDelayTag = hasDelayDates
       ? editForm.delay_tag === '없음'
         ? HOLD_REASON_OPTIONS[0]
@@ -3374,7 +3373,6 @@ export default function App() {
       nextDelayTag = reasonMeta.tag || HOLD_REASON_OPTIONS[0];
       nextDelaySub = (reasonMeta.reason || '').trim() || '해당없음';
     } else if (isPreStartNext) {
-      // 작업착수전: 착수일·종료일 및 Hold 흔적 초기화
       nextActualStart = null;
       nextCloseDate = null;
       nextDelayStart = null;
@@ -3383,7 +3381,6 @@ export default function App() {
       nextDelayTag = '없음';
       nextDelaySub = '해당없음';
     } else if (isWaitingNext) {
-      // 대기: 선행작업 등 대기 상태이므로 Hold 흔적은 초기화하고 대기일 목록에 actionDate 누적
       nextDelayStart = null;
       nextDelayEnd = null;
       nextHoldStart = null;
@@ -3427,11 +3424,7 @@ export default function App() {
       delay_sub: nextDelaySub,
       actual_start: nextActualStart,
       close_date: nextCloseDate,
-      ...(noteLine
-        ? {
-            note: card.note ? `${card.note}\n${noteLine}` : noteLine,
-          }
-        : {}),
+      ...(noteLine ? { note: appendUniqueNoteLine(card.note, noteLine) } : {}),
     };
 
     const { data: updatedRows, error } = await supabase
@@ -3486,7 +3479,6 @@ export default function App() {
     );
   };
 
-  // 상태 변경 시 확인 창 1개만 띄우기
   const handleStatusChange = (card, nextStatus) => {
     if (!card || !nextStatus || card.status === nextStatus) return;
 
@@ -4024,9 +4016,7 @@ export default function App() {
               isCompleting ? 'text-emerald-900' : 'text-amber-950'
             }`}
           >
-            {isCompleting
-              ? '이 작업 끝난 거 맞습니까?'
-              : '이 작업 완료를 취소하겠습니까?'}
+            {isCompleting ? '이 작업 끝난 거 맞습니까?' : '이 작업 완료를 취소하겠습니까?'}
           </span>
           <span
             className={`rounded px-2 py-0.5 text-[10px] font-bold ${
@@ -4425,7 +4415,6 @@ export default function App() {
     );
   };
 
-  // 3단 구조 상세창 (1. 기본정보·착수일/종료일 / 2. 대기일 목록 & Hold 관리 / 3. 연계CDF·메모)
   const renderInlineDetailPanel = (targetCard) => {
     const items = getCardEffectiveItems(targetCard.id);
     const doneCount = items.filter((i) => i.is_done).length;
@@ -4477,7 +4466,6 @@ export default function App() {
         </div>
 
         <form onSubmit={(e) => handleSaveCardDetails(e, targetCard)} className="space-y-3">
-          {/* 1단: 기본 정보 및 착수일/종료일 */}
           <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
             <div className="text-[11px] font-bold text-slate-800">1. 기본 정보 및 착수일</div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -4587,13 +4575,11 @@ export default function App() {
             </div>
           </div>
 
-          {/* 2단: 대기일 목록 (뛰엄뛰엄) & Hold 관리(초기화 포함) */}
           <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-3">
             <div className="text-[11px] font-bold text-slate-800">
               2. 대기일 목록 &amp; Hold 관리
             </div>
 
-            {/* 대기일 개별 날짜 추가/삭제 */}
             <div className="space-y-2 rounded-lg border border-amber-200/80 bg-amber-50/40 p-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold text-amber-900">
@@ -4642,7 +4628,6 @@ export default function App() {
               )}
             </div>
 
-            {/* Hold 수동 수정 및 초기화 */}
             <div className="space-y-2 rounded-lg border border-rose-200/80 bg-rose-50/35 p-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold text-rose-900">
@@ -4728,7 +4713,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* 3단: 연계 CDF · 차기 호기 개선 · 현장 메모 */}
           <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
             <div className="text-[11px] font-bold text-slate-800">
               3. 연계 CDF · 차기 호기 개선 · 메모
@@ -4792,6 +4776,7 @@ export default function App() {
             c.card_no.toLowerCase().includes(q) ||
             c.description.toLowerCase().includes(q) ||
             (c.sta || '').toLowerCase().includes(q) ||
+            (c.bl || '').toLowerCase().includes(q) ||
             (c.assignee || '').toLowerCase().includes(q) ||
             (checklists[c.id] || []).some(
               (it) =>
@@ -4853,7 +4838,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
-      {/* 상태 변환 단일 확인 모달 */}
       {statusConfirmModal.open && statusConfirmModal.card && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <form
@@ -5051,7 +5035,6 @@ export default function App() {
         </div>
       )}
 
-      {/* 모바일(md 미만) 기체 내부용 전체창 작업 모달 */}
       {mobileSheetCardId && (() => {
         const targetCard = cards.find((c) => c.id === mobileSheetCardId);
         if (!targetCard) return null;
@@ -5943,7 +5926,6 @@ export default function App() {
           </div>
         )}
 
-        {/* 6단계 상태 반영 클릭형 KPI 요약 바 */}
         <section className="grid grid-cols-2 gap-2 sm:grid-cols-7">
           <button
             type="button"
@@ -6420,7 +6402,6 @@ export default function App() {
                       : 'border-slate-200 bg-white'
                   }`}
                 >
-                  {/* 모바일(md 미만) 기체 내부 다크 카드 뷰 */}
                   <div
                     onClick={() => setMobileSheetCardId(main.id)}
                     className={`cursor-pointer rounded-xl bg-[#202020] text-[#e6e6e4] md:hidden ${
@@ -6479,7 +6460,6 @@ export default function App() {
                     {!isCompactView && renderMobileChecklistBlock(main)}
                   </div>
 
-                  {/* 데스크톱(md 이상) 기존 카드 뷰 */}
                   <div className={`hidden md:block ${isCompactView ? 'p-3' : 'p-4'}`}>
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">

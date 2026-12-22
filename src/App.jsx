@@ -112,6 +112,29 @@ function checkedDateTime(iso) {
   const min = String(d.getMinutes()).padStart(2, '0');
   return `${yyyy}.${mm}.${dd} ${hh}:${min}`;
 }
+function toCompletedAtIsoFromYmd(ymd, existingIso = '') {
+  const cleanYmd = normalizeYmd(ymd);
+  if (!cleanYmd) return null;
+
+  if (existingIso) {
+    const prev = new Date(existingIso);
+    if (!Number.isNaN(prev.getTime())) {
+      const [y, m, d] = cleanYmd.split('-').map(Number);
+      const next = new Date(
+        y,
+        m - 1,
+        d,
+        prev.getHours(),
+        prev.getMinutes(),
+        prev.getSeconds()
+      );
+      return next.toISOString();
+    }
+  }
+
+  const [y, m, d] = cleanYmd.split('-').map(Number);
+  return new Date(y, m - 1, d, 12, 0, 0).toISOString();
+}
 
 function calcProgressPct(doneCount, totalCount, status) {
   if (totalCount > 0) return Math.round((doneCount / totalCount) * 100);
@@ -3852,6 +3875,39 @@ export default function App() {
       `[${card.card_no}] '${item.title}' 담당자: ${cleanWorker || '미지정'}`
     );
   };
+  const handleChangeChecklistCompletedAt = async (card, item, nextYmd) => {
+    const nextIso = toCompletedAtIsoFromYmd(nextYmd, item.completed_at);
+    if (!nextIso) return;
+
+    const { error } = await supabase
+      .from('card_checklist_items')
+      .update({ completed_at: nextIso })
+      .eq('id', item.id);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    setChecklists((prev) => ({
+      ...prev,
+      [card.id]: (prev[card.id] || []).map((i) =>
+        i.id === item.id ? { ...i, completed_at: nextIso } : i
+      ),
+    }));
+
+    await writeLog({
+      cardId: card.id,
+      cardNo: card.card_no,
+      actionType: 'CHECKLIST',
+      detail: `완료일 수정: ${item.title} → ${normalizeYmd(nextYmd)}`,
+      actor: item.completed_by || card.assignee || '현장작업자',
+    });
+
+    setNoticeMsg(
+      `[${card.card_no}] '${item.title}' 완료일이 ${normalizeYmd(nextYmd)}로 변경되었습니다.`
+    );
+  };
 
   const handleRequestToggleChecklistItem = (card, item) => {
     setErrorMsg('');
@@ -4245,13 +4301,21 @@ export default function App() {
             </select>
 
             {isDone && item.completed_at && (
-              <span
-                title={`완료일시: ${checkedDateTime(item.completed_at)}`}
-                className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
-              >
-                완료 {shortDate(item.completed_at)}
-              </span>
-            )}
+  <label
+    onClick={(e) => e.stopPropagation()}
+    title={`완료일시: ${checkedDateTime(item.completed_at)} (클릭해서 날짜 수정)`}
+    className="inline-flex cursor-pointer items-center gap-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-200"
+  >
+    <span>완료</span>
+    <input
+      type="date"
+      value={normalizeYmd(item.completed_at)}
+      onChange={(e) => handleChangeChecklistCompletedAt(targetCard, item, e.target.value)}
+      className="w-[92px] cursor-pointer bg-transparent font-mono text-[10px] font-bold text-emerald-900 focus:outline-none"
+    />
+  </label>
+)}
+
 
             <button
               type="button"

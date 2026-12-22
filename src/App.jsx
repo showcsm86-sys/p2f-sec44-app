@@ -227,6 +227,16 @@ function getWorkStageLabel(doneCount, totalCount, status) {
 }
 
 function extractWaitDates(card, localWaitMap = {}) {
+  const hasLocalEntry =
+    Boolean(card?.id) &&
+    Object.prototype.hasOwnProperty.call(localWaitMap || {}, card.id);
+
+  if (hasLocalEntry) {
+    return Array.from(
+      new Set((localWaitMap[card.id] || []).map(normalizeYmd).filter(Boolean))
+    ).sort();
+  }
+
   const set = new Set();
   const addDate = (d) => {
     const ymd = normalizeYmd(d);
@@ -235,9 +245,6 @@ function extractWaitDates(card, localWaitMap = {}) {
 
   if (Array.isArray(card?.wait_dates)) {
     card.wait_dates.forEach(addDate);
-  }
-  if (card?.id && Array.isArray(localWaitMap?.[card.id])) {
-    localWaitMap[card.id].forEach(addDate);
   }
   if (Array.isArray(card?.status_history)) {
     for (const h of card.status_history) {
@@ -253,6 +260,7 @@ function extractWaitDates(card, localWaitMap = {}) {
 
   return Array.from(set).sort();
 }
+
 
 function hasActiveHoldRecord(card) {
   if (!card) return false;
@@ -2973,7 +2981,7 @@ export default function App() {
       ? (editForm.delay_sub || '').trim() || '해당없음'
       : '해당없음';
 
-    const nextHistory = hasDelayDates
+        const nextHistory = hasDelayDates
       ? syncLastHoldInHistory(
           targetCard.status_history,
           nextDelayStart,
@@ -2984,6 +2992,18 @@ export default function App() {
       : stripHoldFromHistory(targetCard.status_history);
 
     const sortedWaitDates = persistLocalWaitDates(targetCard.id, editForm.wait_dates);
+
+        const waitDateSet = new Set(sortedWaitDates);
+    const cleanedWaitHistory = (Array.isArray(nextHistory) ? nextHistory : []).filter((h) => {
+      if (h?.status !== '대기') return true;
+      if (Array.isArray(h.dates)) {
+        const filtered = h.dates.map(normalizeYmd).filter((d) => waitDateSet.has(d));
+        h.dates = filtered;
+        return filtered.length > 0;
+      }
+      const d = normalizeYmd(h.date || h.start);
+      return d ? waitDateSet.has(d) : false;
+    });
 
     const payload = {
       card_no: nextCardNo,
@@ -2997,7 +3017,7 @@ export default function App() {
       delay_start: nextDelayStart,
       delay_end: nextDelayEnd,
       hold_start: null,
-      status_history: nextHistory,
+      status_history: cleanedWaitHistory,
       next_ac_improve: !!editForm.next_ac_improve,
       actual_start: editForm.actual_start ? normalizeYmd(editForm.actual_start) : null,
       close_date: editForm.close_date ? normalizeYmd(editForm.close_date) : null,
